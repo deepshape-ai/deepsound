@@ -22,6 +22,7 @@ void main() {
     RecorderController controller, {
     Size size = const Size(390, 844),
     double scale = 1,
+    DateTime Function()? nowProvider,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -37,7 +38,7 @@ void main() {
             ).copyWith(textScaler: TextScaler.linear(scale)),
             child: child!,
           ),
-          home: const Scaffold(body: FilesBody()),
+          home: Scaffold(body: FilesBody(nowProvider: nowProvider)),
         ),
       ),
     );
@@ -61,7 +62,7 @@ void main() {
     );
     expect(preview.maxLines, 2);
     expect(find.byTooltip('更多操作'), findsNothing);
-    expect(find.byType(SurfaceCard), findsNothing);
+    expect(find.byType(SurfaceCard), findsWidgets);
     await tester.tap(find.byKey(const ValueKey('recording-row-$path')));
     await tester.pumpAndSettle();
     expect(find.byTooltip('更多操作'), findsOneWidget);
@@ -75,6 +76,37 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets(
+    'detail and batch recording actions both open the custom share panel',
+    (tester) async {
+      const path = '/tmp/1783917051.wav';
+      final controller = RecorderController(loadPersistedState: false)
+        ..exportedPaths = [path];
+      addTearDown(controller.dispose);
+      await pumpFiles(tester, controller);
+      await tester.tap(find.byKey(const ValueKey('recording-row-$path')));
+      await tester.pumpAndSettle();
+      await tester.tap(iconButton('分享录音'));
+      await tester.pumpAndSettle();
+      expect(find.text('上传至 Minutes'), findsOneWidget);
+      expect(find.text('系统分享'), findsOneWidget);
+      Navigator.of(tester.element(find.text('系统分享'))).pop();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.longPress(find.byKey(const ValueKey('recording-row-$path')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('分享所选'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('上传至 Minutes'), findsOneWidget);
+      expect(find.text('系统分享'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      Navigator.of(tester.element(find.text('系统分享'))).pop();
+      await tester.pumpAndSettle();
+    },
+  );
 
   testWidgets(
     'device download stays available while another file auto transfers',
@@ -110,10 +142,7 @@ void main() {
           ),
         ),
       );
-      expect(
-        tester.widget<IconButton>(iconButton('分享录音')).onPressed,
-        isNull,
-      );
+      expect(tester.widget<IconButton>(iconButton('分享录音')).onPressed, isNull);
       await tester.tap(find.text('下载录音'));
       await tester.pump();
       expect(c.downloadingFileId, 102);
@@ -216,7 +245,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('说话人姓名'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('说话人 1'));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ListTile),
+        matching: find.text('说话人 1'),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('speaker-name-input')),
@@ -225,7 +259,8 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, '保存'));
     await tester.pumpAndSettle();
     expect(controller.transcriptForPath(path), startsWith('张三：第一句话'));
-    expect(find.text('张三：第一句话'), findsOneWidget);
+    expect(find.text('张三'), findsOneWidget);
+    expect(find.text('第一句话'), findsOneWidget);
   });
 
   testWidgets(
@@ -283,9 +318,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
         expect(find.byTooltip('更多操作'), findsNothing);
-        expect(find.text('保存所选'), findsNothing);
+        expect(find.text('分享所选'), findsNothing);
         expect(find.text('删除所选'), findsNothing);
-        final save = find.byTooltip('保存所选');
+        final save = find.byTooltip('分享所选');
         final delete = find.byTooltip('删除所选');
         final cancel = find.byTooltip('取消选择');
         expect(tester.getCenter(save).dy, tester.getCenter(cancel).dy);
@@ -358,10 +393,61 @@ void main() {
       expect(await File(paths.last).readAsString(), '张三：第一行\n张三：第二行');
     },
   );
+
+  testWidgets(
+    'recording lists format yyyy-MM-dd HH:mm titles with relative time ago',
+    (tester) async {
+      final now = DateTime(2026, 11, 30, 10, 45);
+      int unixSeconds(DateTime d) => d.millisecondsSinceEpoch ~/ 1000;
+
+      final fiveMinAgo = unixSeconds(now.subtract(const Duration(minutes: 5)));
+      final threeHrFourMinAgo = unixSeconds(
+        now.subtract(const Duration(hours: 3, minutes: 4)),
+      );
+      final oneDayThreeHrAgo = unixSeconds(
+        now.subtract(const Duration(days: 1, hours: 3)),
+      );
+
+      final controller = RecorderController(loadPersistedState: false)
+        ..connected = true
+        ..exportedPaths = [
+          '/tmp/$fiveMinAgo.wav',
+          '/tmp/$threeHrFourMinAgo.wav',
+          '/tmp/$oneDayThreeHrAgo.wav',
+        ]
+        ..files = [
+          OfflineFileEntry(fileId: fiveMinAgo, sizeBytes: 160),
+          OfflineFileEntry(fileId: 102, sizeBytes: 160),
+        ];
+      addTearDown(controller.dispose);
+
+      await pumpFiles(
+        tester,
+        controller,
+        size: const Size(320, 740),
+        scale: 2.0,
+        nowProvider: () => now,
+      );
+
+      expect(find.text('2026-11-30 10:40 · 5分钟以前'), findsOneWidget);
+      expect(find.text('2026-11-30 07:41 · 3小时4分钟以前'), findsOneWidget);
+      expect(find.text('2026-11-29 07:45 · 1天3小时以前'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('设备端 (2)'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('2026-11-30 10:40 · 5分钟以前'), findsOneWidget);
+      expect(find.text('文件 102'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _TrackingRecorderController extends RecorderController {
-  _TrackingRecorderController() : super(loadPersistedState: false);
+  _TrackingRecorderController() : super(loadPersistedState: false) {
+    autoTranscribe = true;
+  }
 
   int transcribeCalls = 0;
 

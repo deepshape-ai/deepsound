@@ -18,6 +18,8 @@
 
     <application
         android:label="deepsound"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
@@ -49,7 +51,7 @@
             android:name=".RecordingSyncService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

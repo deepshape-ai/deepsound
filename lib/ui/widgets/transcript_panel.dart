@@ -35,14 +35,14 @@ class TranscriptPanel extends StatelessWidget {
     if (compact) {
       if (!hasText && c.sttConfigured) return const SizedBox.shrink();
       return SurfaceCard(
-        borderColor: AppColors.violet.withValues(alpha: 0.25),
+        borderColor: AppColors.border,
         padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (!c.sttConfigured)
               Text(
-                '请在设置中配置语音服务',
+                '录音下载完成后将自动上传至 Minutes 转写',
                 style: const TextStyle(color: AppColors.amber, fontSize: 12),
               )
             else if (hasText)
@@ -75,7 +75,7 @@ class TranscriptPanel extends StatelessWidget {
     }
 
     return SurfaceCard(
-      borderColor: AppColors.violet.withValues(alpha: 0.35),
+      borderColor: AppColors.border,
       padding: const EdgeInsets.all(14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -122,7 +122,7 @@ class TranscriptPanel extends StatelessWidget {
           if (!c.sttConfigured) ...[
             const SizedBox(height: 8),
             Text(
-              '请在设置中配置语音服务',
+              '录音下载完成后将自动上传至 Minutes 转写',
               style: const TextStyle(
                 color: AppColors.amber,
                 fontSize: 12,

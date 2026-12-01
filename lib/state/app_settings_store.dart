@@ -32,7 +32,12 @@ class AppSettingsStore {
       final f = await _file();
       if (!await f.exists()) return const AppSettings();
       final map = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
-      return AppSettings.fromJson(map);
+      final settings = AppSettings.fromJson(map);
+      if (map['transcriptionPolicyVersion'] !=
+          AppSettings.transcriptionPolicyVersion) {
+        await save(settings);
+      }
+      return settings;
     } catch (e) {
       debugPrint('[AppSettings] load failed: $e');
       return const AppSettings();
@@ -58,12 +63,15 @@ class AppSettingsStore {
 }
 
 class AppSettings {
+  /// First backend-first release disables legacy automatic App transcription
+  /// once. An explicit opt-in saved by this version is retained on later starts.
+  static const transcriptionPolicyVersion = 1;
   const AppSettings({
     this.speechProvider,
     this.appleSourceLanguage = '',
     this.sonioxApiKey,
     this.mossApiKey,
-    this.autoTranscribe = true,
+    this.autoTranscribe = false,
     this.autoRealtime = true,
     this.transcriptLanguage = 'auto',
     this.sttMode = SttDisplayMode.transcription,
@@ -118,6 +126,7 @@ class AppSettings {
   }
 
   Map<String, dynamic> toJson() => {
+    'transcriptionPolicyVersion': transcriptionPolicyVersion,
     if (speechProvider != null) 'speechProvider': speechProvider!.name,
     'appleSourceLanguage': appleSourceLanguage,
     if (sonioxApiKey != null && sonioxApiKey!.isNotEmpty)
@@ -151,7 +160,9 @@ class AppSettings {
       appleSourceLanguage: _str(map['appleSourceLanguage']) ?? '',
       sonioxApiKey: _str(map['sonioxApiKey']),
       mossApiKey: _str(map['mossApiKey']),
-      autoTranscribe: map['autoTranscribe'] != false,
+      autoTranscribe:
+          map['transcriptionPolicyVersion'] == transcriptionPolicyVersion &&
+          map['autoTranscribe'] == true,
       autoRealtime: map['autoRealtime'] != false,
       transcriptLanguage: _str(map['transcriptLanguage']) ?? 'auto',
       sttMode: sttMode,

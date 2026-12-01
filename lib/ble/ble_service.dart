@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../protocol/commands.dart';
 import '../protocol/frame.dart';
 import '../protocol/models.dart';
 import 'advertisement.dart';
@@ -71,6 +72,12 @@ class BleService {
         Permission.bluetoothConnect,
         Permission.locationWhenInUse,
       ].request();
+      try {
+        final notif = await Permission.notification.status;
+        if (!notif.isGranted && !notif.isPermanentlyDenied) {
+          await Permission.notification.request();
+        }
+      } catch (_) {}
       return statuses.values.every((s) => s.isGranted || s.isLimited);
     }
     if (Platform.isIOS) {
@@ -574,8 +581,29 @@ class BleService {
     _rxBuffer.addAll(data);
     final packets = ProtocolFrame.processBuffer(_rxBuffer);
     for (final p in packets) {
-      _log('RX $p  ${p.raw.toHex()}');
+      final isAudioSlice =
+          (p.cmdType == RxCmd.transportType ||
+              p.cmdType == RxCmd.transportTypeAlt) &&
+          (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId);
+      if (!isAudioSlice) {
+        _log('RX $p  ${p.raw.toHex()}');
+      }
       _packetController.add(p);
+    }
+  }
+
+  Future<void> setHighPriorityConnection(bool high) async {
+    if (!Platform.isAndroid) return;
+    final device = _device;
+    if (device == null || !device.isConnected) return;
+    try {
+      await device.requestConnectionPriority(
+        connectionPriorityRequest: high
+            ? ConnectionPriority.high
+            : ConnectionPriority.balanced,
+      );
+    } catch (e) {
+      _log('requestConnectionPriority($high) failed: $e');
     }
   }
 

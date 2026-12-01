@@ -14,8 +14,19 @@ class MainActivity : FlutterActivity() {
             try {
                 when (call.method) {
                     "start" -> {
-                        RecordingSyncService.start(applicationContext)
+                        val title = call.argument<String>("title")
+                        val text = call.argument<String>("text")
+                        RecordingSyncService.start(applicationContext, title, text)
                         result.success(null)
+                    }
+                    "update" -> {
+                        val title = call.argument<String>("title") ?: "deepsound · 录音豆已连接"
+                        val text = call.argument<String>("text") ?: "后台保活中 · 保持蓝牙连接与录音同步"
+                        RecordingSyncService.update(applicationContext, title, text)
+                        result.success(null)
+                    }
+                    "isRunning" -> {
+                        result.success(RecordingSyncService.isRunning)
                     }
                     "stop" -> {
                         RecordingSyncService.stop(applicationContext)

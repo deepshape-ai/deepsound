@@ -346,4 +346,32 @@ void main() {
     expect(page.currentTransportTimestamp, 400);
     expect(page.currentTransportDuration, 500);
   });
+
+  test('processBuffer skips absurd length and resyncs on bad checksum', () {
+    final valid = ProtocolFrame.encode(
+      cmdType: 0x01,
+      cmdId: 0x01,
+      payload: const [0x01],
+    );
+    // Replace TX magic with RX magic + fix checksum to simulate a valid RX packet.
+    final rxValid = Uint8List.fromList(valid)
+      ..[0] = 0x09
+      ..[1] = 0xFF;
+    rxValid[rxValid.length - 1] = ProtocolFrame.checksum(
+      rxValid.sublist(0, rxValid.length - 1),
+    );
+
+    final bogusLength = Uint8List.fromList([
+      0x09, 0xFF, 0x00, 0x00, 0x01, 0x1A, 0x08, 0xFF, 0x7F, 0x00,
+    ]);
+    final badChecksum = Uint8List.fromList([
+      0x09, 0xFF, 0x00, 0x00, 0x01, 0x1A, 0x08, 0x0B, 0x00, 0x42, 0x00,
+    ]);
+    final buffer = <int>[...bogusLength, ...badChecksum, ...rxValid];
+    final decoded = ProtocolFrame.processBuffer(buffer);
+    expect(decoded, hasLength(1));
+    expect(decoded.single.cmdType, 0x01);
+    expect(decoded.single.cmdId, 0x01);
+    expect(buffer, isEmpty);
+  });
 }

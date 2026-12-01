@@ -10,6 +10,7 @@ import 'package:anker_recorder/ui/screens/recording_detail_screen.dart';
 import 'package:anker_recorder/ui/screens/settings_screen.dart';
 import 'package:anker_recorder/ui/shell.dart';
 import 'package:anker_recorder/ui/widgets/inline_player.dart';
+import 'package:anker_recorder/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -403,6 +404,40 @@ void main() {
   });
 
   testWidgets(
+    'live recording shows NeedleWaveform and enlarged Stop/Pause controls',
+    (tester) async {
+      final c = _RecordingController()..connected = true;
+      addTearDown(c.dispose);
+      c.start('live-ui', '');
+      await pump(
+        tester,
+        c,
+        RecordingDetailScreen(reference: c.currentRecordingReference!),
+      );
+
+      expect(find.byType(NeedleWaveform), findsOneWidget);
+      final stopFinder = find.byKey(const ValueKey('stop-recording'));
+      final pauseFinder = find.byKey(const ValueKey('pause-recording'));
+      expect(stopFinder, findsOneWidget);
+      expect(pauseFinder, findsOneWidget);
+      expect(find.text('停止'), findsOneWidget);
+      expect(find.text('暂停'), findsOneWidget);
+      expect(tester.getSize(stopFinder).height, greaterThanOrEqualTo(58));
+      expect(tester.getSize(pauseFinder).height, greaterThanOrEqualTo(58));
+
+      final stopButton = tester.widget<FilledButton>(stopFinder);
+      expect(
+        stopButton.style?.backgroundColor?.resolve(<WidgetState>{}),
+        AppColors.stopCrimson,
+      );
+
+      await tester.tap(pauseFinder);
+      await tester.pumpAndSettle();
+      expect(c.recording, isFalse);
+    },
+  );
+
+  testWidgets(
     'live translation opens on translated text and preserves the reader choice',
     (tester) async {
       const reference = RecordingReference(sessionId: 'translated');
@@ -463,7 +498,7 @@ void main() {
   for (final size in [const Size(320, 740), const Size(1024, 900)]) {
     for (final scale in [1.0, 2.0]) {
       testWidgets(
-        'provider settings show only supported controls $size $scale',
+        'settings show clean auto-transcribe & Minutes controls $size $scale',
         (tester) async {
           final c = _RecordingController();
           addTearDown(c.dispose);
@@ -474,33 +509,18 @@ void main() {
             size: size,
             scale: scale,
           );
-          expect(find.text('交流'), findsOneWidget);
-          c.setSpeechProvider(SttProvider.moss);
-          await tester.pumpAndSettle();
-          expect(find.byKey(const ValueKey('apikey-moss')), findsOneWidget);
-          expect(find.text('录音结束后生成文字'), findsOneWidget);
-          expect(find.text('实时模式'), findsNothing);
-          expect(find.text('语言提示'), findsNothing);
-          expect(find.text('交流'), findsNothing);
-          expect(find.text('Soniox API Key'), findsNothing);
+          expect(find.text('自动转写'), findsOneWidget);
+          expect(find.text('语音服务'), findsNothing);
+          expect(find.byKey(const ValueKey('apikey-soniox')), findsNothing);
+          expect(find.byKey(const ValueKey('apikey-moss')), findsNothing);
+          expect(
+            find.byKey(const ValueKey('open-minutes-browser')),
+            findsOneWidget,
+          );
           await savePreview(
             tester,
-            'moss-settings-${size.width.toInt()}-$scale',
+            'minutes-settings-${size.width.toInt()}-$scale',
           );
-          await tester.ensureVisible(find.text('验证并保存'));
-          await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull);
-          c.setSpeechProvider(SttProvider.apple);
-          await tester.pumpAndSettle();
-          expect(find.byKey(const ValueKey('apikey-moss')), findsNothing);
-          final mode = tester.widget<SegmentedButton<SttDisplayMode>>(
-            find.byKey(const ValueKey('stt-display-mode-selector')),
-          );
-          expect(mode.segments.map((s) => s.value), [
-            SttDisplayMode.transcription,
-            SttDisplayMode.translation,
-          ]);
-          expect(find.text('交流'), findsNothing);
           expect(tester.takeException(), isNull);
         },
       );
@@ -509,7 +529,7 @@ void main() {
 
   for (final size in [const Size(320, 740), const Size(1024, 900)]) {
     for (final scale in [1.0, 2.0]) {
-      testWidgets('detail and Apple setup fit $size at text scale $scale', (
+      testWidgets('detail fits $size at text scale $scale', (
         tester,
       ) async {
         const reference = RecordingReference(fileId: 100);
@@ -536,21 +556,8 @@ void main() {
           scale: scale,
         );
         expect(tester.takeException(), isNull);
-        c.setSpeechProvider(SttProvider.apple);
         await pump(tester, c, const SettingsScreen(), size: size, scale: scale);
-        expect(find.text('原文语言'), findsOneWidget);
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('prepare-apple-languages')),
-        );
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        await tester.tap(find.byKey(const ValueKey('prepare-apple-languages')));
-        await tester.pumpAndSettle();
-        expect(c.languagePreparationCalls, 1);
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('stt-display-mode-selector')),
-        );
-        await tester.pumpAndSettle();
+        expect(find.text('自动转写'), findsOneWidget);
         expect(tester.takeException(), isNull);
       });
     }
@@ -971,10 +978,10 @@ void main() {
         scale: 2,
       );
       await tester.ensureVisible(
-        find.byKey(const ValueKey('prepare-apple-languages')),
+        find.byKey(const ValueKey('open-minutes-browser')),
       );
       await tester.pumpAndSettle();
-      await savePreview(tester, 'apple-settings-large-text');
+      await savePreview(tester, 'settings-large-text');
       await tester.pumpWidget(const SizedBox.shrink());
       const manualRef = RecordingReference(fileId: 100, path: '/tmp/100.wav');
       c.views[manualRef.key] = const RecordingViewData(
@@ -1008,7 +1015,10 @@ void main() {
 }
 
 class _RecordingController extends RecorderController {
-  _RecordingController() : super(loadPersistedState: false);
+  _RecordingController() : super(loadPersistedState: false) {
+    // These legacy speech-provider tests explicitly exercise App transcription.
+    autoTranscribe = true;
+  }
   final views = <String, RecordingViewData>{};
   int languagePreparationCalls = 0;
   bool globallyConfigured = true;

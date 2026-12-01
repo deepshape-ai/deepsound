@@ -4,6 +4,53 @@ import 'package:anker_recorder/ai/speech_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('recording notes round-trip without becoming transcript text', () {
+    const note = '客户会议\n下次跟进：周五';
+    final decoded = TranscriptStore.decode(
+      TranscriptStore.encode(
+        byPath: const {},
+        byFileId: const {},
+        aliasesByPath: const {},
+        aliasesByFileId: const {},
+        notes: const {'file:1783917051': note},
+      ),
+    );
+    expect(decoded.notes, {'file:1783917051': note});
+    expect(decoded.byFileId, isEmpty);
+    expect(TranscriptStore.decode({}).notes, isEmpty);
+    expect(
+      TranscriptStore.decode({
+        'notes': {'file:1': 4, 'file:2': '  ', 'file:3': ' valid '},
+      }).notes,
+      {'file:3': 'valid'},
+    );
+  });
+  test(
+    'Minutes links survive JSON persistence and legacy data stays compatible',
+    () {
+      const url = 'https://minutes.deepshape.cn/t/20261130-4ed569fa';
+      final encoded = TranscriptStore.encode(
+        byPath: const {},
+        byFileId: const {},
+        aliasesByPath: const {},
+        aliasesByFileId: const {},
+        minutesLinks: const {'file:1783917051': url},
+      );
+      expect(TranscriptStore.decode(encoded).minutesLinks, {
+        'file:1783917051': url,
+      });
+      expect(TranscriptStore.decode({'version': 2}).minutesLinks, isEmpty);
+      final malformed = TranscriptStore.decode({
+        'minutesLinks': {
+          'file:1': 'https://evil.example/t/x',
+          'file:2': 'https://minutes.deepshape.cn/',
+          'file:3': '$url?temporary=1#text',
+          'file:4': 123,
+        },
+      });
+      expect(malformed.minutesLinks, {'file:3': url});
+    },
+  );
   test('legacy transcript data loads with empty speaker aliases', () {
     final data = TranscriptStore.decode({
       'byPath': {'/tmp/123.wav': '说话人 1：你好'},

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:anker_recorder/ble/realtime_stream.dart';
 import 'package:anker_recorder/crypto/device_crypto.dart';
@@ -83,5 +84,40 @@ void main() {
     await stream.startForFile(fileId);
     expect(await stream.stop(), isNull);
     expect(await _export(fileId).exists(), isFalse);
+  });
+
+  test('trailing audio slices after onRecordingStopped still finalize cleanly', () async {
+    const fileId = 1700000103;
+    final packets = StreamController<DecodedPacket>.broadcast();
+    final stream = RealtimeBleStream(
+      packets: packets.stream,
+      write: (_) async {},
+      crypto: DeviceCrypto(),
+    );
+    addTearDown(() async {
+      await stream.dispose();
+      await packets.close();
+      if (await _export(fileId).exists()) await _export(fileId).delete();
+    });
+
+    await stream.startForFile(fileId);
+    final slicePayload = Uint8List(166);
+    slicePayload.fillRange(5, 165, 1);
+    packets.add(_rx(RxCmd.transportType, RxCmd.fileSliceId, slicePayload));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(stream.state.active, isTrue);
+
+    final finalized = stream.stateStream.firstWhere((s) => !s.active);
+    stream.onRecordingStopped();
+
+    // Trailing slice arrives after stop — must re-arm settle timer, not cancel it.
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    packets.add(_rx(RxCmd.transportType, RxCmd.fileSliceId, slicePayload));
+
+    final state = await finalized.timeout(const Duration(seconds: 4));
+    expect(state.active, isFalse);
+    expect(state.path, endsWith('$fileId.opus'));
+    expect(state.bytesReceived, 320);
+    expect(await File(state.path!).exists(), isTrue);
   });
 }

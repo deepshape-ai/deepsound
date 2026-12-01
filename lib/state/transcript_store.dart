@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'recording.dart';
+import '../minutes/minutes_link.dart';
 
 typedef TranscriptStoreData = ({
   Map<String, String> byPath,
@@ -13,6 +14,8 @@ typedef TranscriptStoreData = ({
   Map<int, Map<String, String>> aliasesByFileId,
   Map<String, TranscriptMetadata> metadata,
   Map<String, RecordingTranslation> translations,
+  Map<String, String> minutesLinks,
+  Map<String, String> notes,
 });
 
 /// Persists completed per-recording transcripts on the app device.
@@ -41,6 +44,8 @@ class TranscriptStore {
     aliasesByFileId: <int, Map<String, String>>{},
     metadata: <String, TranscriptMetadata>{},
     translations: <String, RecordingTranslation>{},
+    minutesLinks: <String, String>{},
+    notes: <String, String>{},
   );
 
   static Future<TranscriptStoreData> load() async {
@@ -97,7 +102,37 @@ class TranscriptStore {
       aliasesByFileId: aliasesByFileId,
       metadata: _decodeMetadata(json['metadata']),
       translations: _decodeTranslations(json['translations']),
+      minutesLinks: _decodeMinutesLinks(json['minutesLinks']),
+      notes: _decodeNotes(json['notes']),
     );
+  }
+
+  static Map<String, String> _decodeMinutesLinks(Object? value) {
+    final links = <String, String>{};
+    if (value is! Map) return links;
+    for (final entry in value.entries) {
+      if (entry.key is! String || entry.value is! String) continue;
+      try {
+        links[entry.key as String] = MinutesTranscriptLink.parse(
+          entry.value as String,
+        ).toString();
+      } on FormatException {
+        // Ignore invalid persisted URLs instead of opening unrelated sites.
+      }
+    }
+    return links;
+  }
+
+  static Map<String, String> _decodeNotes(Object? value) {
+    if (value is! Map) return {};
+    return {
+      for (final entry in value.entries)
+        if (entry.key is String &&
+            entry.value is String &&
+            (entry.value as String).trim().isNotEmpty &&
+            (entry.value as String).length <= 5000)
+          entry.key as String: (entry.value as String).trim(),
+    };
   }
 
   static Map<String, TranscriptMetadata> _decodeMetadata(Object? value) {
@@ -152,6 +187,8 @@ class TranscriptStore {
     required Map<int, Map<String, String>> aliasesByFileId,
     Map<String, TranscriptMetadata> metadata = const {},
     Map<String, RecordingTranslation> translations = const {},
+    Map<String, String> minutesLinks = const {},
+    Map<String, String> notes = const {},
     bool strict = false,
   }) {
     final paths = Map<String, String>.from(byPath);
@@ -160,9 +197,20 @@ class TranscriptStore {
     final idAliases = _copyAliases(aliasesByFileId);
     final meta = Map<String, TranscriptMetadata>.from(metadata);
     final translated = Map<String, RecordingTranslation>.from(translations);
+    final links = Map<String, String>.from(minutesLinks);
+    final noteSnapshot = Map<String, String>.from(notes);
     final operation = _pendingSave.then(
-      (_) =>
-          _write(paths, ids, pathAliases, idAliases, meta, translated, strict),
+      (_) => _write(
+        paths,
+        ids,
+        pathAliases,
+        idAliases,
+        meta,
+        translated,
+        links,
+        noteSnapshot,
+        strict,
+      ),
     );
     _pendingSave = operation.catchError((Object _) {});
     return operation;
@@ -182,6 +230,8 @@ class TranscriptStore {
     required Map<int, Map<String, String>> aliasesByFileId,
     Map<String, TranscriptMetadata> metadata = const {},
     Map<String, RecordingTranslation> translations = const {},
+    Map<String, String> minutesLinks = const {},
+    Map<String, String> notes = const {},
   }) => <String, dynamic>{
     'version': 2,
     'byPath': byPath,
@@ -194,6 +244,8 @@ class TranscriptStore {
     'translations': translations.map(
       (key, value) => MapEntry(key, value.toJson()),
     ),
+    'minutesLinks': minutesLinks,
+    'notes': notes,
   };
 
   static Future<void> _write(
@@ -203,6 +255,8 @@ class TranscriptStore {
     Map<int, Map<String, String>> aliasesByFileId,
     Map<String, TranscriptMetadata> metadata,
     Map<String, RecordingTranslation> translations,
+    Map<String, String> minutesLinks,
+    Map<String, String> notes,
     bool strict,
   ) async {
     try {
@@ -214,6 +268,8 @@ class TranscriptStore {
         aliasesByFileId: aliasesByFileId,
         metadata: metadata,
         translations: translations,
+        minutesLinks: minutesLinks,
+        notes: notes,
       );
       final temporary = File('${file.path}.tmp');
       await temporary.writeAsString(

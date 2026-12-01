@@ -21,126 +21,137 @@ class DeviceScreen extends StatelessWidget {
     final info = c.info;
     final micBat = info?.battery;
     final caseBat = info?.boxBattery;
+    final canPop = Navigator.canPop(context);
+    final idleStatus = c.recording
+        ? '录音中'
+        : (c.statusMessage?.isNotEmpty == true ? c.statusMessage! : '空闲待命');
+
     return GradientScaffold(
       appBar: AppBar(
-        title: Row(
-          children: [
-            Image.asset(
-              'assets/product/d3200_device_connected_white.webp',
-              width: 40,
-              height: 40,
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => Image.asset(
-                'assets/product/hero_connected_white.png',
-                width: 40,
-                height: 40,
-                fit: BoxFit.contain,
-                errorBuilder: (_, _, _) => const Icon(
-                  Icons.headphones_rounded,
-                  size: 28,
-                  color: AppColors.textMuted,
+        automaticallyImplyLeading: false,
+        leadingWidth: canPop ? 58 : null,
+        leading: canPop
+            ? Padding(
+                padding: const EdgeInsets.only(left: 14),
+                child: Center(
+                  child: _CircleDeviceHeaderButton(
+                    child: const BackButton(color: AppColors.textPrimary),
+                  ),
+                ),
+              )
+            : null,
+        title: Text(
+          info?.hasIdentity == true ? '设备管理 · D3200' : '设备管理 · 已连接',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          _CircleDeviceHeaderButton(
+            child: IconButton(
+              tooltip: '刷新',
+              onPressed: c.phase == AppPhase.busy ? null : c.refreshInfo,
+              icon: const Icon(
+                Icons.refresh_rounded,
+                size: 19,
+                color: AppColors.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Tooltip(
+            message: '断开连接',
+            child: Material(
+              color: AppColors.coralSoft,
+              shape: const StadiumBorder(),
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: c.disconnect,
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  child: Text(
+                    '断开',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.stopCrimson,
+                    ),
+                  ),
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                info?.hasIdentity == true ? 'soundcore Work' : '已连接',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            onPressed: c.phase == AppPhase.busy ? null : c.refreshInfo,
-            icon: const Icon(Icons.refresh_rounded),
           ),
-          IconButton(
-            tooltip: '断开连接',
-            onPressed: c.disconnect,
-            icon: const Icon(Icons.link_off_rounded, color: AppColors.coral),
-          ),
+          const SizedBox(width: 16),
         ],
       ),
       child: SafeArea(
+        top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 100),
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 36),
           children: [
-            const SectionLabel('电量'),
-            _DeviceSection(
+            const SectionLabel('电量状态'),
+            SurfaceCard(
               key: const ValueKey('device-battery-section'),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              borderRadius: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+              child: Column(
                 children: [
-                  Column(
+                  Row(
                     children: [
-                      Image.asset(
-                        'assets/product/d3200_device_white.webp',
-                        height: 28,
-                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      Expanded(
+                        child: _BatteryItem(
+                          icon: Icons.mic_rounded,
+                          iconBg: AppColors.accentSoft,
+                          iconColor: AppColors.accent,
+                          percent: micBat,
+                          charging: info?.charging ?? false,
+                          label: '麦克风',
+                        ),
                       ),
-                      const SizedBox(height: 4),
-                      BatteryRing(
-                        percent: micBat ?? 0,
-                        charging: info?.charging ?? false,
-                        size: 72,
+                      Container(
+                        width: 1,
+                        height: 44,
+                        color: AppColors.border,
                       ),
-                      const SizedBox(height: 5),
-                      const Text(
-                        '麦克风',
-                        style: TextStyle(
-                          color: AppColors.textSecondary,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 12,
+                      Expanded(
+                        child: _BatteryItem(
+                          icon: Icons.battery_charging_full_rounded,
+                          iconBg: AppColors.mintSoft,
+                          iconColor: AppColors.mint,
+                          percent: caseBat,
+                          charging: info?.boxCharging ?? false,
+                          label: '充电盒',
                         ),
                       ),
                     ],
                   ),
-                  Container(width: 1, height: 82, color: AppColors.border),
-                  Column(
-                    children: [
-                      Image.asset(
-                        'assets/product/d3200_chargebox_white.webp',
-                        height: 28,
-                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                      ),
-                      const SizedBox(height: 4),
-                      BatteryRing(
-                        percent: caseBat ?? 0,
-                        charging: info?.boxCharging ?? false,
-                        size: 72,
-                      ),
-                      const SizedBox(height: 5),
-                      const Text(
-                        '充电盒',
-                        style: TextStyle(
-                          color: AppColors.textSecondary,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
+                  const SizedBox(height: 12),
+                  Text(
+                    idleStatus,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textMuted,
+                    ),
                   ),
                 ],
               ),
             ),
             const SizedBox(height: 18),
-            const SectionLabel('录音'),
-            _DeviceSection(
+            const SectionLabel('硬件控制'),
+            SurfaceCard(
               key: const ValueKey('device-recording-section'),
+              borderRadius: 22,
+              padding: const EdgeInsets.all(16),
               child: Column(
                 children: [
                   Row(
                     children: [
                       Expanded(
                         child: AccentButton(
-                          label: c.recording ? '录音中…' : '开始',
+                          label: c.recording ? '录音中…' : '开始录音',
                           icon: Icons.mic_rounded,
-                          color: AppColors.coral,
+                          color: AppColors.stopCrimson,
                           onPressed: c.recording || c.blocksRecordingControl
                               ? null
                               : c.startRecord,
@@ -152,7 +163,9 @@ class DeviceScreen extends StatelessWidget {
                           label: '暂停',
                           icon: Icons.pause_rounded,
                           filled: false,
-                          color: AppColors.amber,
+                          color: AppColors.accent,
+                          foregroundColor: AppColors.textPrimary,
+                          backgroundColor: AppColors.pillSoft,
                           onPressed: !c.recording || c.phase == AppPhase.busy
                               ? null
                               : c.pauseRecord,
@@ -165,15 +178,20 @@ class DeviceScreen extends StatelessWidget {
                     label: '同步设备时钟',
                     icon: Icons.schedule_rounded,
                     filled: false,
+                    color: AppColors.accent,
+                    foregroundColor: AppColors.textPrimary,
+                    backgroundColor: AppColors.pillSoft,
                     onPressed: c.phase == AppPhase.busy ? null : c.syncTime,
                   ),
                 ],
               ),
             ),
             const SizedBox(height: 18),
-            const SectionLabel('配对绑定'),
-            _DeviceSection(
+            const SectionLabel('配对与固件认证'),
+            SurfaceCard(
               key: const ValueKey('device-pairing-section'),
+              borderRadius: 22,
+              padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -183,6 +201,13 @@ class DeviceScreen extends StatelessWidget {
                         child: AccentButton(
                           label: c.bound ? '已绑定' : '绑定',
                           icon: Icons.link_rounded,
+                          color: AppColors.accent,
+                          foregroundColor: c.bound
+                              ? AppColors.accent
+                              : Colors.white,
+                          backgroundColor: c.bound
+                              ? AppColors.accentSoft
+                              : AppColors.accent,
                           onPressed: c.bound || c.phase == AppPhase.busy
                               ? null
                               : () => c.bindDevice(),
@@ -191,10 +216,12 @@ class DeviceScreen extends StatelessWidget {
                       const SizedBox(width: 10),
                       Expanded(
                         child: AccentButton(
-                          label: '解绑',
+                          label: '解绑设备',
                           icon: Icons.link_off_rounded,
                           filled: false,
                           color: AppColors.textSecondary,
+                          foregroundColor: AppColors.textSecondary,
+                          backgroundColor: AppColors.pillSoft,
                           onPressed: !c.bound || c.phase == AppPhase.busy
                               ? null
                               : () async {
@@ -233,18 +260,21 @@ class DeviceScreen extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 14),
                   const Divider(),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 12),
                   _FirmwareAuthPanel(controller: c),
                 ],
               ),
             ),
             const SizedBox(height: 18),
-            const SectionLabel('设备信息'),
-            _DeviceSection(
+            const SectionLabel('设备信息与重置'),
+            SurfaceCard(
               key: const ValueKey('device-info-section'),
+              borderRadius: 22,
+              padding: const EdgeInsets.all(16),
               child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const _DeviceInfoRow(label: '产品', value: 'D3200'),
                   const Divider(),
@@ -266,15 +296,18 @@ class DeviceScreen extends StatelessWidget {
                 ],
               ),
             ),
-            const SizedBox(height: 18),
-            const SectionLabel('危险操作'),
-            _DeviceSection(
+            const SizedBox(height: 12),
+            SurfaceCard(
               key: const ValueKey('device-danger-section'),
-              borderColor: AppColors.coral.withValues(alpha: 0.25),
+              borderRadius: 22,
+              padding: const EdgeInsets.all(14),
+              borderColor: AppColors.stopCrimson.withValues(alpha: 0.24),
               child: AccentButton(
-                label: '恢复出厂设置',
+                label: '恢复出厂设置 (0x01/0xB8)',
                 icon: Icons.restart_alt_rounded,
-                color: AppColors.coral,
+                color: AppColors.stopCrimson,
+                foregroundColor: AppColors.stopCrimson,
+                backgroundColor: AppColors.coralSoft,
                 filled: false,
                 onPressed: c.phase == AppPhase.busy
                     ? null
@@ -285,8 +318,7 @@ class DeviceScreen extends StatelessWidget {
                             backgroundColor: AppColors.bgCard,
                             title: const Text('确定恢复出厂？'),
                             content: const Text(
-                              '将发送重置指令（0x01/0xB8）。'
-                              '设备将恢复默认设置。',
+                              '将发送重置指令（0x01/0xB8）。设备将恢复默认设置。',
                               style: TextStyle(color: AppColors.textSecondary),
                             ),
                             actions: [
@@ -298,7 +330,9 @@ class DeviceScreen extends StatelessWidget {
                                 onPressed: () => Navigator.pop(ctx, true),
                                 child: const Text(
                                   '重置',
-                                  style: TextStyle(color: AppColors.coral),
+                                  style: TextStyle(
+                                    color: AppColors.stopCrimson,
+                                  ),
                                 ),
                               ),
                             ],
@@ -311,6 +345,96 @@ class DeviceScreen extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _CircleDeviceHeaderButton extends StatelessWidget {
+  const _CircleDeviceHeaderButton({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.92),
+        shape: BoxShape.circle,
+        border: Border.all(color: AppColors.border),
+        boxShadow: AppColors.cardShadow,
+      ),
+      child: Center(child: child),
+    );
+  }
+}
+
+class _BatteryItem extends StatelessWidget {
+  const _BatteryItem({
+    required this.icon,
+    required this.iconBg,
+    required this.iconColor,
+    required this.percent,
+    required this.charging,
+    required this.label,
+  });
+
+  final IconData icon;
+  final Color iconBg;
+  final Color iconColor;
+  final int? percent;
+  final bool charging;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
+          child: Icon(icon, size: 19, color: iconColor),
+        ),
+        const SizedBox(width: 10),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  percent != null ? '$percent%' : '—',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (charging) ...[
+                  const SizedBox(width: 3),
+                  const Icon(
+                    Icons.bolt_rounded,
+                    size: 15,
+                    color: AppColors.amber,
+                  ),
+                ],
+              ],
+            ),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AppColors.textSecondary,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -329,7 +453,7 @@ class _FirmwareAuthPanel extends StatelessWidget {
       case DeviceAuthState.noBindingKey:
         return ('设备无密钥', AppColors.amber);
       case DeviceAuthState.failed:
-        return ('认证失败', AppColors.coral);
+        return ('认证失败', AppColors.stopCrimson);
       case DeviceAuthState.unknown:
         return (
           controller.hasAuthCredentials ? '已保存密钥' : '未配置密钥',
@@ -358,7 +482,7 @@ class _FirmwareAuthPanel extends StatelessWidget {
                 style: TextStyle(
                   color: AppColors.textPrimary,
                   fontSize: 13,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ),
@@ -376,7 +500,7 @@ class _FirmwareAuthPanel extends StatelessWidget {
             height: 1.35,
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
@@ -384,6 +508,13 @@ class _FirmwareAuthPanel extends StatelessWidget {
                 label: '密钥绑定',
                 icon: Icons.vpn_key_rounded,
                 filled: !c.hasAuthCredentials,
+                color: AppColors.obsidian,
+                foregroundColor: !c.hasAuthCredentials
+                    ? Colors.white
+                    : AppColors.textPrimary,
+                backgroundColor: !c.hasAuthCredentials
+                    ? AppColors.obsidian
+                    : AppColors.pillSoft,
                 onPressed: busy ? null : () => c.bindDeviceWithKey(),
               ),
             ),
@@ -393,6 +524,9 @@ class _FirmwareAuthPanel extends StatelessWidget {
                 label: '导入密钥',
                 icon: Icons.upload_file_rounded,
                 filled: false,
+                color: AppColors.accent,
+                foregroundColor: AppColors.textPrimary,
+                backgroundColor: AppColors.pillSoft,
                 onPressed: busy ? null : () => _showAuthImportDialog(context, c),
               ),
             ),
@@ -407,6 +541,9 @@ class _FirmwareAuthPanel extends StatelessWidget {
                   label: '重新认证',
                   icon: Icons.verified_user_outlined,
                   filled: false,
+                  color: AppColors.accent,
+                  foregroundColor: AppColors.accent,
+                  backgroundColor: AppColors.accentSoft,
                   onPressed: busy
                       ? null
                       : () async {
@@ -425,6 +562,8 @@ class _FirmwareAuthPanel extends StatelessWidget {
                   icon: Icons.delete_outline_rounded,
                   filled: false,
                   color: AppColors.textSecondary,
+                  foregroundColor: AppColors.textSecondary,
+                  backgroundColor: AppColors.pillSoft,
                   onPressed: busy ? null : () => c.clearAuthCredentials(),
                 ),
               ),
@@ -556,7 +695,7 @@ Future<void> _showAuthImportDialog(
                   Text(
                     formError!,
                     style: const TextStyle(
-                      color: AppColors.coral,
+                      color: AppColors.stopCrimson,
                       fontSize: 12,
                     ),
                   ),
@@ -608,29 +747,6 @@ Future<void> _showAuthImportDialog(
   emailCtrl.dispose();
 }
 
-class _DeviceSection extends StatelessWidget {
-  const _DeviceSection({
-    super.key,
-    required this.child,
-    this.padding = const EdgeInsets.fromLTRB(0, 12, 0, 16),
-    this.borderColor = AppColors.border,
-  });
-
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-  final Color borderColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: borderColor)),
-      ),
-      child: Padding(padding: padding, child: child),
-    );
-  }
-}
-
 class _DeviceInfoRow extends StatelessWidget {
   const _DeviceInfoRow({required this.label, required this.value});
 
@@ -656,6 +772,7 @@ class _DeviceInfoRow extends StatelessWidget {
           Expanded(
             child: Text(
               value,
+              textAlign: TextAlign.right,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
@@ -671,7 +788,7 @@ class _DeviceInfoRow extends StatelessWidget {
   }
 }
 
-/// Disconnected Device tab: still show last known / bound unit.
+/// Disconnected Device management view: clean Misty Purple card + scan CTA.
 class _OfflineDeviceView extends StatelessWidget {
   const _OfflineDeviceView({required this.controller});
 
@@ -681,15 +798,33 @@ class _OfflineDeviceView extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final d = c.displayDevice;
+    final canPop = Navigator.canPop(context);
 
     return GradientScaffold(
+      appBar: AppBar(
+        automaticallyImplyLeading: false,
+        leadingWidth: canPop ? 58 : null,
+        leading: canPop
+            ? Padding(
+                padding: const EdgeInsets.only(left: 14),
+                child: Center(
+                  child: _CircleDeviceHeaderButton(
+                    child: const BackButton(color: AppColors.textPrimary),
+                  ),
+                ),
+              )
+            : null,
+        title: const Text('设备管理'),
+      ),
       child: SafeArea(
+        top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
           children: [
             if (d != null) ...[
               SurfaceCard(
                 glow: true,
+                borderRadius: 24,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -731,9 +866,9 @@ class _OfflineDeviceView extends StatelessWidget {
                         height: 1.35,
                       ),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 18),
                     AccentButton(
-                      label: '扫描并连接',
+                      label: '扫描连接设备',
                       icon: Icons.radar_rounded,
                       onPressed: () => showScanDevicesSheet(context),
                     ),
@@ -741,15 +876,27 @@ class _OfflineDeviceView extends StatelessWidget {
                 ),
               ),
             ] else ...[
-              const SizedBox(height: 48),
+              const SizedBox(height: 24),
               SurfaceCard(
                 glow: true,
+                borderRadius: 24,
                 child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Icon(
-                      Icons.devices_other_rounded,
-                      size: 48,
-                      color: AppColors.textMuted,
+                    Center(
+                      child: Container(
+                        width: 64,
+                        height: 64,
+                        decoration: const BoxDecoration(
+                          color: AppColors.accentSoft,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.devices_other_rounded,
+                          size: 32,
+                          color: AppColors.accent,
+                        ),
+                      ),
                     ),
                     const SizedBox(height: 16),
                     Text(
@@ -762,13 +909,13 @@ class _OfflineDeviceView extends StatelessWidget {
                       '扫描附近的 soundcore Work（D3200）并连接。',
                       textAlign: TextAlign.center,
                       style: TextStyle(
-                        color: AppColors.textMuted,
+                        color: AppColors.textSecondary,
                         fontSize: 13,
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 18),
                     AccentButton(
-                      label: '扫描设备',
+                      label: '扫描连接设备',
                       icon: Icons.radar_rounded,
                       onPressed: () => showScanDevicesSheet(context),
                     ),
@@ -842,14 +989,14 @@ class _OfflineProductImage extends StatelessWidget {
                 width: 40,
                 height: 40,
                 decoration: BoxDecoration(
-                  color: AppColors.coral.withValues(alpha: 0.08),
+                  color: AppColors.coralSoft,
                   shape: BoxShape.circle,
                   border: Border.all(
-                    color: AppColors.coral.withValues(alpha: 0.24),
+                    color: AppColors.stopCrimson.withValues(alpha: 0.24),
                   ),
                   boxShadow: [
                     BoxShadow(
-                      color: AppColors.coral.withValues(alpha: 0.12),
+                      color: AppColors.stopCrimson.withValues(alpha: 0.12),
                       blurRadius: 14,
                       offset: const Offset(0, 5),
                     ),
@@ -857,8 +1004,8 @@ class _OfflineProductImage extends StatelessWidget {
                 ),
                 child: const Icon(
                   Icons.bluetooth_disabled_rounded,
-                  size: 24,
-                  color: AppColors.coral,
+                  size: 22,
+                  color: AppColors.stopCrimson,
                 ),
               ),
             ),

@@ -75,10 +75,18 @@ class RealtimeBleStream {
   int _received = 0;
   bool _decryptOn = false;
   bool _starting = false;
+  bool _stopRequested = false;
   Timer? _idleFinalizeTimer;
   Future<String?>? _finalizeInFlight;
 
   void _log(String m) => debugPrint('[Realtime] $m');
+
+  void _armIdleFinalizeTimer() {
+    _idleFinalizeTimer?.cancel();
+    _idleFinalizeTimer = Timer(const Duration(seconds: 2), () {
+      unawaited(_finalize(keepActive: false, reason: 'recording_stopped'));
+    });
+  }
 
   void _emit(RealtimeStreamState s) {
     _state = s;
@@ -93,6 +101,7 @@ class RealtimeBleStream {
       return;
     }
     _starting = true;
+    _stopRequested = false;
     try {
       await _openSession(fileId);
       await write(
@@ -140,6 +149,7 @@ class RealtimeBleStream {
     _fileId = fileId;
     _received = offset;
     _decryptOn = false;
+    _stopRequested = false;
     _log('open $path (append offset=$offset)');
   }
 
@@ -195,7 +205,11 @@ class RealtimeBleStream {
       final n = _writeSlices(pkt.raw);
       if (n > 0) {
         _received += n;
-        _idleFinalizeTimer?.cancel();
+        if (_stopRequested) {
+          _armIdleFinalizeTimer();
+        } else {
+          _idleFinalizeTimer?.cancel();
+        }
         _emit(
           _state.copyWith(
             active: true,
@@ -249,10 +263,8 @@ class RealtimeBleStream {
   /// Call when recording pauses/stops — finalize after a short idle settle.
   void onRecordingStopped() {
     if (!_state.active && _sink == null) return;
-    _idleFinalizeTimer?.cancel();
-    _idleFinalizeTimer = Timer(const Duration(seconds: 2), () {
-      unawaited(_finalize(keepActive: false, reason: 'recording_stopped'));
-    });
+    _stopRequested = true;
+    _armIdleFinalizeTimer();
   }
 
   Future<String?> _finalize({
@@ -282,6 +294,7 @@ class RealtimeBleStream {
     required String emptyMessage,
   }) async {
     _idleFinalizeTimer?.cancel();
+    _stopRequested = false;
     final path = _path;
     final id = _fileId;
     final bytes = _received;

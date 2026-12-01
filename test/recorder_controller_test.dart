@@ -89,61 +89,46 @@ void main() {
     expect(controller.sonioxTranslationModeAvailable, isFalse);
   });
 
-  testWidgets('settings selector enables Soniox translation mode', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 1600);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets(
+    'settings screen removes speech provider controls and toggles autoTranscribe',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
-    final controller = RecorderController(loadPersistedState: false)
-      ..autoTranscribe = true;
-    addTearDown(controller.dispose);
+      final controller = RecorderController(loadPersistedState: false);
+      addTearDown(controller.dispose);
 
-    await tester.pumpWidget(
-      ChangeNotifierProvider.value(
-        value: controller,
-        child: const MaterialApp(home: SettingsScreen()),
-      ),
-    );
-    expect(find.text('设置'), findsNothing);
-    expect(find.text('服务商'), findsNothing);
-    expect(find.textContaining('xAI'), findsNothing);
-    expect(find.byKey(const ValueKey('apikey-soniox')), findsOneWidget);
-    final languageSelector = tester.widget<DropdownButton<String>>(
-      find.descendant(
-        of: find.byKey(const ValueKey('transcript-language-selector')),
-        matching: find.byType(DropdownButton<String>),
-      ),
-    );
-    expect(languageSelector.items!.first.value, 'auto');
-    expect(languageSelector.items!.first.child, isA<Text>());
-    expect((languageSelector.items!.first.child as Text).data, '自动');
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('stt-display-mode-selector')),
-    );
-    await tester.pump();
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: controller,
+          child: const MaterialApp(home: SettingsScreen()),
+        ),
+      );
+      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('自动传输'), findsOneWidget);
+      expect(find.text('自动转写'), findsOneWidget);
+      expect(find.text('语音服务'), findsNothing);
+      expect(find.textContaining('xAI'), findsNothing);
+      expect(find.byKey(const ValueKey('apikey-soniox')), findsNothing);
+      expect(find.byKey(const ValueKey('apikey-moss')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('settings-transfer-group')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('settings-stt-group')), findsOneWidget);
+      expect(find.byType(SurfaceCard), findsWidgets);
 
-    final selector = tester.widget<SegmentedButton<SttDisplayMode>>(
-      find.byKey(const ValueKey('stt-display-mode-selector')),
-    );
-    selector.onSelectionChanged?.call({SttDisplayMode.translation});
-    await tester.pump();
-
-    expect(controller.sttMode, SttDisplayMode.translation);
-    expect(find.text('目标语言'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('settings-transfer-group')),
-      findsOneWidget,
-    );
-    expect(find.byKey(const ValueKey('settings-stt-group')), findsOneWidget);
-    expect(find.byType(SurfaceCard), findsNothing);
-
-    languageSelector.onChanged?.call('en');
-    await tester.pump();
-    expect(controller.transcriptLanguage, 'en');
-  });
+      final autoTranscribeSwitch = find.descendant(
+        of: find.byKey(const ValueKey('auto-transcribe-switch')),
+        matching: find.byType(Switch),
+      );
+      await tester.tap(autoTranscribeSwitch);
+      await tester.pump();
+      expect(controller.autoTranscribe, isTrue);
+    },
+  );
 
   testWidgets('connected Device uses flat management sections', (tester) async {
     tester.view.physicalSize = const Size(390, 1600);
@@ -172,7 +157,7 @@ void main() {
       expect(find.byKey(ValueKey(key)), findsOneWidget);
     }
     expect(find.text('绑定后播报（实验）'), findsNothing);
-    expect(find.byType(SurfaceCard), findsNothing);
+    expect(find.byType(SurfaceCard), findsWidgets);
   });
 
   testWidgets('communication detail keeps equal rotated panels after pause', (

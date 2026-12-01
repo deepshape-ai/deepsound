@@ -6,6 +6,7 @@ class ProtocolFrame {
 
   static const List<int> txMagic = [0x08, 0xEE, 0x00, 0x00, 0x00];
   static const List<int> rxMagic = [0x09, 0xFF, 0x00, 0x00];
+  static const int maxPacketLen = 4096;
 
   /// Build phone → device command.
   ///
@@ -71,7 +72,7 @@ class ProtocolFrame {
       i = found;
       if (i + 9 > buffer.length) break;
       final totalLen = (buffer[i + 7] & 0xFF) | ((buffer[i + 8] & 0xFF) << 8);
-      if (totalLen < 10) {
+      if (totalLen < 10 || totalLen > maxPacketLen) {
         i++;
         continue;
       }
@@ -79,8 +80,11 @@ class ProtocolFrame {
       final slice = buffer.sublist(i, i + totalLen);
       if (verifyChecksum(slice)) {
         results.add(DecodedPacket.fromBytes(slice));
+        i += totalLen;
+      } else {
+        // Resync to the next 09 FF 00 00 header instead of skipping past valid packets.
+        i++;
       }
-      i += totalLen;
     }
     // compact consumed
     if (i > 0 && i <= buffer.length) {
