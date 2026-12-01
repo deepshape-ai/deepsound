@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../state/recording_time.dart';
 import 'frame.dart';
 
 class DeviceInfoModel {
@@ -342,17 +343,12 @@ class OfflineFileEntry {
   /// Decrypted bytes expected from a complete transfer.
   int get payloadBytes => frameCount * payloadBytesPerFrame;
 
-  DateTime? get fileIdAsDate {
-    if (fileId > 1e9 && fileId < 2e10) {
-      return DateTime.fromMillisecondsSinceEpoch(fileId * 1000);
-    }
-    return null;
-  }
+  DateTime? get fileIdAsDate => recordingDateFromFileId(fileId);
 
   String get title {
     final d = fileIdAsDate;
     if (d != null) {
-      return '${d.year}-${_p(d.month)}-${_p(d.day)} ${_p(d.hour)}:${_p(d.minute)}';
+      return formatRecordingDateTime(d);
     }
     return '文件 $fileId';
   }
@@ -365,8 +361,6 @@ class OfflineFileEntry {
     }
     return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
-
-  static String _p(int n) => n.toString().padLeft(2, '0');
 }
 
 class OfflineFileList {

@@ -5,16 +5,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../ai/stt_types.dart';
 import '../../protocol/models.dart';
 import '../../state/recorder_controller.dart';
+import '../../state/recording_time.dart';
 import '../recording_navigation.dart';
 import '../../theme/app_theme.dart';
 import '../../wifi/wifi_export_service.dart';
 import '../widgets/widgets.dart';
+import '../widgets/recording_share_sheet.dart';
 
 /// On-device + local export file list (embedded in Home when not live recording).
 ///
@@ -23,9 +24,11 @@ class FilesBody extends StatefulWidget {
   const FilesBody({
     super.key,
     this.padding = const EdgeInsets.fromLTRB(20, 8, 20, 0),
+    this.nowProvider,
   });
 
   final EdgeInsets padding;
+  final DateTime Function()? nowProvider;
 
   /// Display cleanup: Soniox `<end>` → newline (see [normalizeSttText]).
   static String cleanTranscript(String raw) => normalizeSttText(raw);
@@ -48,12 +51,17 @@ class FilesBody extends StatefulWidget {
 }
 
 class _FilesBodyState extends State<FilesBody>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final TabController _tabs;
+  Timer? _relativeTimeTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _relativeTimeTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
     _tabs = TabController(length: 2, vsync: this);
     _tabs.addListener(() {
       if (!_tabs.indexIsChanging) setState(() {});
@@ -61,7 +69,16 @@ class _FilesBodyState extends State<FilesBody>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
   void dispose() {
+    _relativeTimeTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _tabs.dispose();
     super.dispose();
   }
@@ -69,9 +86,10 @@ class _FilesBodyState extends State<FilesBody>
   @override
   Widget build(BuildContext context) {
     final c = context.watch<RecorderController>();
+    final now = (widget.nowProvider ?? DateTime.now)();
     final exporting = c.isExporting || c.needsWifiJoin;
     final busy =
-        c.phase == AppPhase.busy || exporting || c.downloadingFileId != null;
+        c.blocksRecordingControl || exporting || c.downloadingFileId != null;
     final localPaths = c.exportedPaths.toList();
     final localCount = c.exportedPaths.length;
     final deviceCount = c.files.length;
@@ -82,6 +100,7 @@ class _FilesBodyState extends State<FilesBody>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _ExportBanner(controller: c),
+          _BleTransferBanner(controller: c),
           if (c.errorMessage != null) ...[
             const SizedBox(height: 12),
             SurfaceCard(
@@ -111,39 +130,33 @@ class _FilesBodyState extends State<FilesBody>
             ),
           ],
           const SizedBox(height: 8),
-          DecoratedBox(
-            decoration: const BoxDecoration(
-              border: Border(bottom: BorderSide(color: AppColors.border)),
-            ),
-            child: TabBar(
-              controller: _tabs,
-              dividerColor: Colors.transparent,
-              indicatorSize: TabBarIndicatorSize.label,
-              indicatorColor: AppColors.accent,
-              indicatorWeight: 2,
-              labelColor: AppColors.accent,
-              unselectedLabelColor: AppColors.textSecondary,
-              labelStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
-              ),
-              unselectedLabelStyle: Theme.of(context).textTheme.labelLarge
-                  ?.copyWith(fontWeight: FontWeight.w500, fontSize: 13),
-              tabs: [
-                Tab(text: localCount > 0 ? '本地 ($localCount)' : '本地'),
-                Tab(text: deviceCount > 0 ? '设备端 ($deviceCount)' : '设备端'),
-              ],
-            ),
+          _FilesSegmentHeader(
+            activeIndex: _tabs.index,
+            localLabel: localCount > 0 ? '本地 ($localCount)' : '本地',
+            deviceLabel: deviceCount > 0 ? '设备端 ($deviceCount)' : '设备端',
+            onSelectTab: (index) {
+              if (_tabs.index != index) {
+                _tabs.animateTo(index);
+                setState(() {});
+              }
+            },
+            onSyncTap: () {
+              if (c.connected) {
+                if (!busy) c.refreshDeviceFiles();
+              } else {
+                RecordingNavigation.openDevice(context);
+              }
+            },
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           Expanded(
             child: TabBarView(
               controller: _tabs,
               children: [
                 // ── 已导出（本地） ─────────────────────────────────
-                _LocalExportsTab(paths: localPaths),
+                _LocalExportsTab(paths: localPaths, now: now),
                 // ── 设备端 ────────────────────────────────────────
-                _DeviceFilesTab(busy: busy),
+                _DeviceFilesTab(busy: busy, now: now),
               ],
             ),
           ),
@@ -153,10 +166,151 @@ class _FilesBodyState extends State<FilesBody>
   }
 }
 
+class _FilesSegmentHeader extends StatelessWidget {
+  const _FilesSegmentHeader({
+    required this.activeIndex,
+    required this.localLabel,
+    required this.deviceLabel,
+    required this.onSelectTab,
+    required this.onSyncTap,
+  });
+
+  final int activeIndex;
+  final String localLabel;
+  final String deviceLabel;
+  final ValueChanged<int> onSelectTab;
+  final VoidCallback onSyncTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            constraints.maxWidth < 330 ||
+            MediaQuery.textScalerOf(context).scale(13) > 20;
+        return Row(
+          children: [
+            Flexible(
+              child: Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: AppColors.border),
+                  boxShadow: AppColors.cardShadow,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: _SegmentPill(
+                        label: localLabel,
+                        selected: activeIndex == 0,
+                        onTap: () => onSelectTab(0),
+                      ),
+                    ),
+                    Flexible(
+                      child: _SegmentPill(
+                        label: deviceLabel,
+                        selected: activeIndex == 1,
+                        onTap: () => onSelectTab(1),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Material(
+              color: AppColors.accentSoft,
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: AppColors.accent.withValues(alpha: 0.16),
+                ),
+              ),
+              child: InkWell(
+                key: const ValueKey('sync-device-button'),
+                customBorder: const StadiumBorder(),
+                onTap: onSyncTap,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 10 : 12,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.sync_rounded,
+                        size: 15,
+                        color: AppColors.accent,
+                      ),
+                      if (!compact) ...[
+                        const SizedBox(width: 5),
+                        const Text(
+                          '同步设备',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.accent,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _SegmentPill extends StatelessWidget {
+  const _SegmentPill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: selected ? AppColors.accent : Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              color: selected ? Colors.white : AppColors.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _LocalExportsTab extends StatefulWidget {
-  const _LocalExportsTab({required this.paths});
+  const _LocalExportsTab({required this.paths, required this.now});
 
   final List<String> paths;
+  final DateTime now;
 
   @override
   State<_LocalExportsTab> createState() => _LocalExportsTabState();
@@ -179,26 +333,14 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
     if (_selected.isEmpty || _saving) return;
     setState(() => _saving = true);
     try {
-      final paths = await context
-          .read<RecorderController>()
-          .prepareLocalSharePaths(_selected);
-      if (!context.mounted) return;
-      if (paths.isEmpty) throw StateError('所选文件不存在');
-
-      final box = context.findRenderObject() as RenderBox?;
-      final origin = box == null
-          ? null
-          : box.localToGlobal(Offset.zero) & box.size;
-      final result = await SharePlus.instance.share(
-        ShareParams(
-          files: paths.map(XFile.new).toList(),
-          title: '保存或分享录音',
-          subject: '录音导出',
-          sharePositionOrigin: origin,
-        ),
+      final shared = await showRecordingShareSheet(
+        context,
+        controller: context.read<RecorderController>(),
+        audioPaths: _selected.toList(),
+        title: '分享录音',
       );
       if (!mounted) return;
-      if (result.status == ShareResultStatus.success) {
+      if (shared) {
         setState(() {
           _selecting = false;
           _selected.clear();
@@ -278,7 +420,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                 selectablePaths.isNotEmpty &&
                 _selected.length == selectablePaths.length,
             saving: _saving,
-            saveLabel: _saving ? '保存中…' : '保存所选',
+            saveLabel: _saving ? '分享中…' : '分享所选',
             onSelectAll: _saving || _deleting || selectablePaths.isEmpty
                 ? null
                 : () => setState(() => _selected.addAll(selectablePaths)),
@@ -318,14 +460,14 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                 : ListView.separated(
                     physics: const AlwaysScrollableScrollPhysics(),
                     key: const PageStorageKey('local-recordings-scroll'),
-                    padding: const EdgeInsets.only(bottom: 20),
+                    padding: const EdgeInsets.only(bottom: 108),
                     itemCount: widget.paths.length,
-                    separatorBuilder: (_, _) =>
-                        const Divider(height: 1, color: AppColors.border),
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
                     itemBuilder: (context, i) {
                       final path = widget.paths[i];
                       return _LocalExportCard(
                         path: path,
+                        now: widget.now,
                         selecting: _selecting,
                         selected: _selected.contains(path),
                         onSelected: _saving || _deleting || !selectable(path)
@@ -464,9 +606,10 @@ class _SelectionToolbar extends StatelessWidget {
 }
 
 class _DeviceFilesTab extends StatelessWidget {
-  const _DeviceFilesTab({required this.busy});
+  const _DeviceFilesTab({required this.busy, required this.now});
 
   final bool busy;
+  final DateTime now;
 
   Future<void> _deleteSelected(
     BuildContext context,
@@ -570,7 +713,7 @@ class _DeviceFilesTab extends StatelessWidget {
                     hint: _Hint(
                       icon: Icons.link_off_rounded,
                       title: '未连接设备',
-                      body: '点右上角「扫描」连接 soundcore Work，即可列出设备端录音。',
+                      body: '点顶部「设备管理」或横幅扫描连接 soundcore Work，即可列出设备端录音。',
                     ),
                   )
                 : c.files.isEmpty
@@ -585,15 +728,28 @@ class _DeviceFilesTab extends StatelessWidget {
                 : ListView.separated(
                     physics: const AlwaysScrollableScrollPhysics(),
                     key: const PageStorageKey('device-recordings-scroll'),
-                    padding: const EdgeInsets.only(bottom: 20),
+                    padding: const EdgeInsets.only(bottom: 108),
                     itemCount: c.files.length,
-                    separatorBuilder: (_, _) =>
-                        const Divider(height: 1, color: AppColors.border),
+                    separatorBuilder: (_, _) => const SizedBox(height: 10),
                     itemBuilder: (context, i) {
                       final f = c.files[i];
                       final selected = c.selectedFileIds.contains(f.fileId);
-                      final hasLocal = c.localPathFor(f.fileId) != null;
+                      final hasLocal = c.isDeviceFileCompleteLocally(f.fileId);
                       final downloading = c.activeBleDownloadFileId == f.fileId;
+                      final transfer = c.bleTransferProgress;
+                      String? downloadingStatus;
+                      if (downloading &&
+                          transfer != null &&
+                          transfer.fileId == f.fileId) {
+                        downloadingStatus =
+                            transfer.stage == BleTransferStage.converting
+                            ? '保存音频中…'
+                            : transfer.percent != null
+                            ? '下载中 ${transfer.percent}%'
+                            : '下载中…';
+                      } else if (downloading) {
+                        downloadingStatus = '下载中…';
+                      }
                       final locked = c
                           .recordingView(
                             RecordingReference(
@@ -604,10 +760,12 @@ class _DeviceFilesTab extends StatelessWidget {
                           .audioLocked;
                       return _DeviceFileTile(
                         file: f,
+                        now: now,
                         selecting: c.selecting,
                         selected: selected,
                         hasLocal: hasLocal,
                         downloading: downloading,
+                        statusText: downloadingStatus,
                         onTap: c.selecting
                             ? (busy || locked
                                   ? null
@@ -652,6 +810,7 @@ class _DeviceFilesTab extends StatelessWidget {
 class _LocalExportCard extends StatelessWidget {
   const _LocalExportCard({
     required this.path,
+    required this.now,
     this.selecting = false,
     this.selected = false,
     this.onSelected,
@@ -659,10 +818,49 @@ class _LocalExportCard extends StatelessWidget {
   });
 
   final String path;
+  final DateTime now;
   final bool selecting;
   final bool selected;
   final VoidCallback? onSelected;
   final VoidCallback? onLongPress;
+
+  Future<void> _openShare(
+    BuildContext context,
+    RecorderController c,
+    RecordingViewData recording,
+  ) async {
+    if (recording.audioLocked) return;
+    try {
+      await showRecordingShareSheet(
+        context,
+        controller: c,
+        audioPaths: [path],
+        title: recording.title,
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法分享，请重试')));
+    }
+  }
+
+  Future<void> _openMinutes(BuildContext context, Uri link) async {
+    try {
+      final opened = await launchUrl(link, mode: LaunchMode.externalApplication);
+      if (!opened && context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法打开 Minutes 网页，请稍后重试')));
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法打开 Minutes 网页，请稍后重试')));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -672,7 +870,14 @@ class _LocalExportCard extends StatelessWidget {
       path: path,
     );
     final recording = c.recordingView(reference);
+    final recordingDate = recordingDateFromFileId(reference.fileId);
+    final relativeTime = recordingDate == null
+        ? null
+        : formatRelativeTimeAgo(recordingDate, now: now);
     final text = FilesBody.cleanTranscript(recording.text);
+    final note = c.recordingNoteFor(recording.reference);
+    final minutesLink = c.minutesLinkFor(recording.reference);
+    final autoUploading = c.isAutoUploadingToMinutes(path);
     final loaded = c.playingPath == path;
     final duration = FilesBody.formatDuration(c.localDurationForPath(path));
     final status = recording.audioLocked
@@ -684,88 +889,288 @@ class _LocalExportCard extends StatelessWidget {
         : text.isNotEmpty
         ? '已转写'
         : null;
-    return Material(
-      color: selected
-          ? AppColors.mint.withValues(alpha: 0.08)
-          : Colors.transparent,
+
+    return SurfaceCard(
+      borderRadius: 20,
+      padding: EdgeInsets.zero,
+      borderColor: selected
+          ? AppColors.accent.withValues(alpha: 0.65)
+          : AppColors.border,
+      backgroundColor: selected
+          ? AppColors.accentSoft.withValues(alpha: 0.72)
+          : Colors.white.withValues(alpha: 0.94),
       child: InkWell(
         key: ValueKey('recording-row-$path'),
+        borderRadius: BorderRadius.circular(20),
         onLongPress: onLongPress,
         onTap: selecting
             ? (recording.audioLocked ? null : onSelected)
             : () => RecordingNavigation.open(context, reference),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 16),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (selecting)
-                Checkbox(
-                  value: selected,
-                  onChanged: recording.audioLocked || onSelected == null
-                      ? null
-                      : (_) => onSelected?.call(),
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.only(top: 3, right: 12),
-                  child: Icon(
-                    loaded
-                        ? Icons.graphic_eq_rounded
-                        : Icons.audio_file_outlined,
-                    color: loaded ? AppColors.accent : AppColors.textMuted,
-                    size: 24,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (selecting)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: Checkbox(
+                        value: selected,
+                        onChanged: recording.audioLocked || onSelected == null
+                            ? null
+                            : (_) => onSelected?.call(),
+                      ),
+                    )
+                  else
+                    Container(
+                      width: 38,
+                      height: 38,
+                      margin: const EdgeInsets.only(right: 12),
+                      decoration: BoxDecoration(
+                        color: loaded
+                            ? AppColors.accent
+                            : AppColors.accentSoft,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        loaded
+                            ? Icons.graphic_eq_rounded
+                            : Icons.description_outlined,
+                        color: loaded ? Colors.white : AppColors.accent,
+                        size: 20,
+                      ),
+                    ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _RecordingTitleText(
+                          title: recording.title,
+                          relativeTime: relativeTime,
+                          fontSize: 15,
+                          color: AppColors.textPrimary,
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '$duration${status == null ? '' : ' · $status'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: recording.error != null
+                                ? AppColors.stopCrimson
+                                : AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      recording.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 15,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '$duration${status == null ? '' : ' · $status'}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: recording.error != null
-                            ? AppColors.coral
-                            : AppColors.textSecondary,
-                      ),
-                    ),
-                    if (text.isNotEmpty && !selecting) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        text,
-                        key: ValueKey('recording-preview-$path'),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          height: 1.45,
-                          color: AppColors.textSecondary,
+                  if (!selecting) ...[
+                    const SizedBox(width: 8),
+                    Material(
+                      color: AppColors.pillSoft,
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: recording.audioLocked
+                            ? null
+                            : () => _openShare(context, c, recording),
+                        child: Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Icon(
+                            Icons.share_outlined,
+                            size: 18,
+                            color: recording.audioLocked
+                                ? AppColors.textMuted
+                                : AppColors.textPrimary,
+                          ),
                         ),
                       ),
-                    ],
+                    ),
+                  ],
+                ],
+              ),
+              if (!selecting) ...[
+                if (text.isNotEmpty || note.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.bg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppColors.border),
+                    ),
+                    child: text.isNotEmpty
+                        ? Text(
+                            text,
+                            key: ValueKey('recording-preview-$path'),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              height: 1.45,
+                              color: AppColors.textSecondary,
+                            ),
+                          )
+                        : Text(
+                            '备注：$note',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              height: 1.4,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (minutesLink != null)
+                      Material(
+                        color: AppColors.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => _openMinutes(context, minutesLink),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 5,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.open_in_new_rounded,
+                                  size: 14,
+                                  color: AppColors.accent,
+                                ),
+                                SizedBox(width: 5),
+                                Flexible(
+                                  child: Text(
+                                    'Minutes ↗',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      )
+                    else if (autoUploading)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.accentSoft,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.accent,
+                              ),
+                            ),
+                            SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '上传 Minutes 中…',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.accent,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Material(
+                        color: recording.audioLocked
+                            ? AppColors.pillSoft
+                            : AppColors.obsidian,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: recording.audioLocked
+                              ? null
+                              : () => _openShare(context, c, recording),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 5,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.cloud_upload_outlined,
+                                  size: 14,
+                                  color: recording.audioLocked
+                                      ? AppColors.textMuted
+                                      : Colors.white,
+                                ),
+                                const SizedBox(width: 5),
+                                Flexible(
+                                  child: Text(
+                                    '上传 Minutes',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: recording.audioLocked
+                                          ? AppColors.textMuted
+                                          : Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    const Text(
+                      '点击打开详情 ›',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.accent,
+                      ),
+                    ),
                   ],
                 ),
-              ),
-              if (!selecting)
-                const Padding(
-                  padding: EdgeInsets.only(top: 3, left: 8),
-                  child: Icon(
-                    Icons.chevron_right_rounded,
-                    color: AppColors.textMuted,
-                    size: 20,
-                  ),
-                ),
+              ],
             ],
           ),
         ),
@@ -783,9 +1188,9 @@ Future<void> startWifiExport(BuildContext context, RecorderController c) async {
     isScrollControlled: true,
     isDismissible: false,
     enableDrag: false,
-    backgroundColor: AppColors.bgElevated,
+    backgroundColor: AppColors.bgCard,
     shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
     ),
     builder: (ctx) => _WifiJoinSheet(controller: c),
   );
@@ -894,6 +1299,134 @@ class _ExportBanner extends StatelessWidget {
             Text(
               p.error!,
               style: const TextStyle(color: AppColors.coral, fontSize: 12),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _BleTransferBanner extends StatelessWidget {
+  const _BleTransferBanner({required this.controller});
+
+  final RecorderController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = controller.bleTransferProgress;
+    final uploadStatus = controller.minutesAutoUploadActive
+        ? controller.minutesAutoUploadStatus
+        : null;
+    final uploadError = controller.minutesAutoUploadError;
+    if (p == null && uploadStatus == null && uploadError == null) {
+      return const SizedBox.shrink();
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (p != null)
+            SurfaceCard(
+              borderColor: AppColors.accent.withValues(alpha: 0.35),
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.bluetooth_audio_rounded,
+                        color: AppColors.accent,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${p.isAuto ? "自动传输 ${p.completedCount}/${p.totalCount}" : "正在下载"}'
+                          '${p.stage == BleTransferStage.converting ? " · 保存本地音频…" : (p.percent != null ? " · ${p.percent}%" : "")}'
+                          ' · ${p.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 28),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: controller.cancelBleTransfer,
+                        child: const Text('取消'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: p.fraction,
+                      minHeight: 5,
+                      backgroundColor: AppColors.border,
+                      color: AppColors.accent,
+                    ),
+                  ),
+                  if (p.expectedBytes > 0 &&
+                      p.stage == BleTransferStage.downloading) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      '${(p.receivedBytes / 1024).toStringAsFixed(1)} / ${(p.expectedBytes / 1024).toStringAsFixed(1)} KB',
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          if (uploadStatus != null || uploadError != null) ...[
+            if (p != null) const SizedBox(height: 8),
+            SurfaceCard(
+              borderColor: (uploadError != null
+                      ? AppColors.coral
+                      : AppColors.accent)
+                  .withValues(alpha: 0.35),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: [
+                  Icon(
+                    uploadError != null
+                        ? Icons.cloud_off_rounded
+                        : Icons.cloud_upload_outlined,
+                    size: 16,
+                    color: uploadError != null
+                        ? AppColors.coral
+                        : AppColors.accent,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      uploadError ?? uploadStatus!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: uploadError != null
+                            ? AppColors.coral
+                            : AppColors.textPrimary,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ],
@@ -1396,10 +1929,12 @@ class _CredRow extends StatelessWidget {
 class _DeviceFileTile extends StatelessWidget {
   const _DeviceFileTile({
     required this.file,
+    required this.now,
     required this.selecting,
     required this.selected,
     required this.hasLocal,
     required this.downloading,
+    this.statusText,
     this.onTap,
     this.onLongPress,
     this.onExport,
@@ -1407,10 +1942,12 @@ class _DeviceFileTile extends StatelessWidget {
   });
 
   final OfflineFileEntry file;
+  final DateTime now;
   final bool selecting;
   final bool selected;
   final bool hasLocal;
   final bool downloading;
+  final String? statusText;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final VoidCallback? onExport;
@@ -1418,38 +1955,48 @@ class _DeviceFileTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: selected
-          ? AppColors.mint.withValues(alpha: 0.08)
-          : Colors.transparent,
+    final recordingDate = file.fileIdAsDate;
+    final relativeTime = recordingDate == null
+        ? null
+        : formatRelativeTimeAgo(recordingDate, now: now);
+    return SurfaceCard(
+      borderRadius: 20,
+      padding: EdgeInsets.zero,
+      borderColor: selected
+          ? AppColors.accent.withValues(alpha: 0.65)
+          : AppColors.border,
+      backgroundColor: selected
+          ? AppColors.accentSoft.withValues(alpha: 0.72)
+          : Colors.white.withValues(alpha: 0.94),
       child: InkWell(
         key: ValueKey('device-recording-row-${file.fileId}'),
+        borderRadius: BorderRadius.circular(20),
         onLongPress: onLongPress,
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           child: Row(
             children: [
               if (selecting) ...[
                 Icon(
                   selected ? Icons.check_circle_rounded : Icons.circle_outlined,
-                  color: selected ? AppColors.mint : AppColors.textMuted,
+                  color: selected ? AppColors.accent : AppColors.textMuted,
                   size: 22,
                 ),
                 const SizedBox(width: 10),
               ],
               Container(
-                width: 42,
-                height: 42,
+                width: 40,
+                height: 40,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(12),
-                  color: AppColors.violet.withValues(alpha: 0.15),
+                  color: AppColors.accentSoft,
                 ),
                 child: Icon(
                   hasLocal
                       ? Icons.audiotrack_rounded
                       : Icons.audiotrack_outlined,
-                  color: AppColors.violet,
+                  color: AppColors.accent,
                 ),
               ),
               const SizedBox(width: 12),
@@ -1457,18 +2004,16 @@ class _DeviceFileTile extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      file.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textPrimary,
-                      ),
+                    _RecordingTitleText(
+                      title: file.title,
+                      relativeTime: relativeTime,
+                      color: AppColors.textPrimary,
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '${file.sizeLabel}${hasLocal ? ' · 已下载' : ''}',
+                      downloading && statusText != null
+                          ? statusText!
+                          : '${file.sizeLabel}${hasLocal ? ' · 已下载' : ''}',
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppColors.textSecondary,
@@ -1491,7 +2036,7 @@ class _DeviceFileTile extends StatelessWidget {
                           dimension: 20,
                           child: CircularProgressIndicator(
                             strokeWidth: 2.5,
-                            color: AppColors.mint,
+                            color: AppColors.accent,
                           ),
                         )
                       : Icon(
@@ -1500,7 +2045,7 @@ class _DeviceFileTile extends StatelessWidget {
                               : Icons.download_rounded,
                           color: hasLocal || onExport == null
                               ? AppColors.textMuted
-                              : AppColors.mint,
+                              : AppColors.accent,
                         ),
                 ),
                 IconButton(
@@ -1508,13 +2053,55 @@ class _DeviceFileTile extends StatelessWidget {
                   onPressed: onDelete,
                   icon: const Icon(
                     Icons.delete_outline_rounded,
-                    color: AppColors.coral,
+                    color: AppColors.stopCrimson,
                   ),
                 ),
               ],
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _RecordingTitleText extends StatelessWidget {
+  const _RecordingTitleText({
+    required this.title,
+    this.relativeTime,
+    this.fontSize,
+    this.color,
+  });
+
+  final String title;
+  final String? relativeTime;
+  final double? fontSize;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text.rich(
+      TextSpan(
+        text: title,
+        children: [
+          if (relativeTime != null)
+            TextSpan(
+              text: ' · $relativeTime',
+              style: const TextStyle(
+                fontWeight: FontWeight.w400,
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+        ],
+      ),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontWeight: FontWeight.w600,
+        fontSize: fontSize,
+        color: color,
+        fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
   }

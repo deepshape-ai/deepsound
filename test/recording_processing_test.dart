@@ -19,6 +19,35 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'notes can be edited and cleared without changing transcript or Minutes link',
+    () async {
+      final c = RecorderController(loadPersistedState: false);
+      addTearDown(c.dispose);
+      expect(c.autoTranscribe, isFalse);
+      const ref = RecordingReference(
+        fileId: 1783917051,
+        path: '/tmp/1783917051.wav',
+      );
+      c.rememberTranscript(ref.path!, 'Existing text');
+      final url = Uri.parse('https://minutes.deepshape.cn/t/20261130-4ed569fa');
+      await c.setMinutesLink(ref, url);
+      await c.setRecordingNote(ref, ' Initial note ');
+      expect(c.recordingNoteFor(ref), 'Initial note');
+      await c.setRecordingNote(ref, '修改后的备注\n第二行');
+      expect(c.recordingNoteFor(ref), '修改后的备注\n第二行');
+      await expectLater(
+        c.setRecordingNote(ref, 'x' * 5001),
+        throwsArgumentError,
+      );
+      expect(c.recordingNoteFor(ref), '修改后的备注\n第二行');
+      await c.setRecordingNote(ref, '  ');
+      expect(c.recordingNoteFor(ref), isEmpty);
+      expect(c.transcriptForPath(ref.path!), 'Existing text');
+      expect(c.minutesLinkFor(ref), url);
+    },
+  );
+
   RecorderController controller(_Apple apple, {_Ble? ble, _Soniox? soniox}) {
     final result =
         RecorderController(
@@ -78,12 +107,15 @@ void main() {
       await file.writeAsBytes([1, 2, 3]);
       final moss = FakeMoss()..apiKeyOverride = 'initial-key';
       final ble = _Ble();
-      final c = RecorderController(
-        loadPersistedState: false,
-        ble: ble,
-        mossSpeech: moss,
-        appleSpeech: _Apple(),
-      )..speechProvider = SttProvider.moss;
+      final c =
+          RecorderController(
+              loadPersistedState: false,
+              ble: ble,
+              mossSpeech: moss,
+              appleSpeech: _Apple(),
+            )
+            ..speechProvider = SttProvider.moss
+            ..autoTranscribe = true;
       addTearDown(c.dispose);
       await c.startRecord();
       c.handleRealtimeStateForTesting(
@@ -126,12 +158,15 @@ void main() {
     await file.writeAsBytes([1, 2, 3]);
     final moss = FakeMoss()..apiKeyOverride = 'key';
     final ble = _Ble();
-    final c = RecorderController(
-      loadPersistedState: false,
-      ble: ble,
-      mossSpeech: moss,
-      appleSpeech: _Apple(),
-    )..speechProvider = SttProvider.moss;
+    final c =
+        RecorderController(
+            loadPersistedState: false,
+            ble: ble,
+            mossSpeech: moss,
+            appleSpeech: _Apple(),
+          )
+          ..speechProvider = SttProvider.moss
+          ..autoTranscribe = true;
     addTearDown(c.dispose);
     await c.startRecord();
     c.handleRealtimeStateForTesting(
@@ -491,6 +526,50 @@ void main() {
     c.rememberTranscript(renamed, 'New source');
     expect(c.recordingView(ref).translation, isNull);
   });
+
+  test(
+    'Minutes association follows file ID through rename and is removed with local audio',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'minutes-association-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File('${directory.path}/1783917051.wav');
+      await file.writeAsBytes([1, 2, 3]);
+      final c = controller(_Apple())..exportedPaths = [file.path];
+      final url = Uri.parse('https://minutes.deepshape.cn/t/20261130-4ed569fa');
+      await c.setMinutesLink(RecordingReference(path: file.path), url);
+      await c.setRecordingNote(
+        RecordingReference(path: file.path),
+        '会议备注\n待办事项',
+      );
+      expect(
+        c.minutesLinkFor(const RecordingReference(fileId: 1783917051)),
+        url,
+      );
+      final renamed = await c.renameLocalExport(file.path, 'Interview');
+      expect(
+        c.recordingNoteFor(RecordingReference(path: renamed)),
+        '会议备注\n待办事项',
+      );
+      expect(c.minutesLinkFor(RecordingReference(path: renamed)), url);
+      c.rememberTranscript(renamed, 'Updated local transcript');
+      expect(
+        c.recordingNoteFor(RecordingReference(path: renamed)),
+        '会议备注\n待办事项',
+      );
+      expect(c.minutesLinkFor(RecordingReference(path: renamed)), url);
+      await c.deleteLocalExports([renamed]);
+      expect(
+        c.recordingNoteFor(const RecordingReference(fileId: 1783917051)),
+        isEmpty,
+      );
+      expect(
+        c.minutesLinkFor(const RecordingReference(fileId: 1783917051)),
+        isNull,
+      );
+    },
+  );
 
   test(
     'Apple live revisions replace partial text and pause rejects late events',

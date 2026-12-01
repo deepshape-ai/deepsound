@@ -3,6 +3,22 @@ import 'package:anker_recorder/state/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'App transcription defaults off and migrates legacy enabled settings once',
+    () {
+      expect(const AppSettings().autoTranscribe, isFalse);
+      expect(AppSettings.fromJson({}).autoTranscribe, isFalse);
+      final legacy = AppSettings.fromJson({
+        'autoTranscribe': true,
+        'sonioxApiKey': 'keep-key',
+      });
+      expect(legacy.autoTranscribe, isFalse);
+      expect(legacy.sonioxApiKey, 'keep-key');
+      final optedIn = legacy.copyWith(autoTranscribe: true);
+      expect(AppSettings.fromJson(optedIn.toJson()).autoTranscribe, isTrue);
+      expect(AppSettings.fromJson(legacy.toJson()).autoTranscribe, isFalse);
+    },
+  );
   test('MOSS credentials round-trip independently of Soniox', () {
     final settings = AppSettings.fromJson({
       'speechProvider': 'moss',

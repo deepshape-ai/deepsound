@@ -43,7 +43,8 @@ class BleFilePull {
   Future<String> pullFile(
     OfflineFileEntry file, {
     // Maximum time without a file packet, not a cap on total transfer time.
-    Duration timeout = const Duration(seconds: 90),
+    Duration timeout = const Duration(seconds: 25),
+    Duration nearCompleteTimeout = const Duration(seconds: 3),
     void Function(int received, int expected)? onProgress,
   }) async {
     _cancelled = false;
@@ -56,6 +57,7 @@ class BleFilePull {
     final highlights = <int>[];
     var expected = file.payloadBytes;
     var decryptOn = false;
+    var rejected = false;
     int? mismatchedHeadId;
     final fileIdStr = '${file.fileId}';
     final head = Completer<void>();
@@ -66,9 +68,15 @@ class BleFilePull {
           pkt.cmdType != RxCmd.transportTypeAlt) {
         return;
       }
-      if (mismatchedHeadId != null) return;
+      if (rejected || mismatchedHeadId != null) return;
       if (pkt.cmdId == RxCmd.fileHeadId) {
         inactivity.reset();
+        if (pkt.isRejected) {
+          rejected = true;
+          _log('device rejected file ${file.fileId}');
+          if (!head.isCompleted) head.complete();
+          return;
+        }
         final secret = AudioFileSecretKey.parseFrame(pkt.raw);
         if (secret != null && secret.fileId != file.fileId) {
           // The device can answer with another file's head (for example while
@@ -125,25 +133,43 @@ class BleFilePull {
       );
       _log('requested file ${file.fileId}');
 
+      final headTimeout = timeout < const Duration(seconds: 15)
+          ? timeout
+          : const Duration(seconds: 15);
       try {
         await Future.any([
           head.future,
           _cancelCompleter!.future,
-        ]).timeout(const Duration(seconds: 15));
+        ]).timeout(headTimeout);
       } on TimeoutException {
         _log('no file head yet — waiting for slices');
       }
       if (_cancelled) throw const BleFilePullCancelled();
+      _throwIfRejected(rejected);
       _throwIfMismatchedHead(mismatchedHeadId, file.fileId);
 
+      final settleTimeout = nearCompleteTimeout < timeout
+          ? nearCompleteTimeout
+          : timeout;
+      final noDataTimeout = timeout < const Duration(seconds: 15)
+          ? timeout
+          : const Duration(seconds: 15);
       while (!_cancelled && inactivity.elapsed < timeout) {
-        if (mismatchedHeadId != null) break;
+        if (rejected || mismatchedHeadId != null) break;
         if (done.isCompleted) break;
         if (expected > 0 && received >= expected) break;
+        if (received == 0 && inactivity.elapsed >= noDataTimeout) break;
+        if (expected > 0 &&
+            received >= expected * 0.95 &&
+            inactivity.elapsed >= settleTimeout) {
+          _log('near-complete settle for ${file.fileId}: $received/$expected');
+          break;
+        }
         await Future<void>.delayed(const Duration(milliseconds: 80));
       }
 
       if (_cancelled) throw const BleFilePullCancelled();
+      _throwIfRejected(rejected);
       _throwIfMismatchedHead(mismatchedHeadId, file.fileId);
 
       if (expected > 0 && received < expected * 0.95) {
@@ -180,6 +206,11 @@ class BleFilePull {
       await sub.cancel();
       _cancelCompleter = null;
     }
+  }
+
+  static void _throwIfRejected(bool rejected) {
+    if (!rejected) return;
+    throw StateError('设备拒绝了文件传输请求，请先完成设备认证或稍后重试');
   }
 
   static void _throwIfMismatchedHead(int? headId, int requestedId) {

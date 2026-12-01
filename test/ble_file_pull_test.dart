@@ -181,6 +181,61 @@ void main() {
     await expectLater(pull.pullFile(file), throwsStateError);
   });
 
+  test('rejected file request fails immediately instead of waiting for timeout', () async {
+    final packets = StreamController<DecodedPacket>();
+    final file = OfflineFileEntry(fileId: 1700000004, sizeBytes: 20);
+    final pull = BleFilePull(
+      packets: packets.stream,
+      write: (_) async {
+        packets.add(
+          DecodedPacket(
+            raw: Uint8List.fromList(const [0xFF]),
+            statusByte: 1,
+            cmdType: RxCmd.transportType,
+            cmdId: RxCmd.fileHeadId,
+            payload: Uint8List.fromList(const [0xFF]),
+          ),
+        );
+      },
+      crypto: DeviceCrypto(),
+    );
+    addTearDown(packets.close);
+
+    await expectLater(
+      pull.pullFile(file, timeout: const Duration(seconds: 10)),
+      throwsStateError,
+    );
+  });
+
+  test('near-complete BLE export settles cleanly when 1A0A done packet is missed', () async {
+    final packets = StreamController<DecodedPacket>();
+    // 20 frames (3200 bytes) expected; send 19 frames (95%) without 1A/0A done.
+    final file = OfflineFileEntry(fileId: 1700000005, sizeBytes: 400);
+    final pull = BleFilePull(
+      packets: packets.stream,
+      write: (_) async {
+        packets.add(_packet(RxCmd.fileHeadId, _headFrame(file.fileId, 20 * 166)));
+        for (var i = 0; i < 19; i++) {
+          packets.add(_packet(RxCmd.fileSliceId, _sliceFrame(i)));
+        }
+      },
+      crypto: DeviceCrypto(),
+    );
+
+    final path = await pull.pullFile(
+      file,
+      timeout: const Duration(seconds: 10),
+      nearCompleteTimeout: const Duration(milliseconds: 120),
+    );
+    addTearDown(() async {
+      await packets.close();
+      final output = File(path);
+      if (await output.exists()) await output.delete();
+    });
+
+    expect(await File(path).length(), 19 * 160);
+  });
+
   test('file list values map to frames, duration, and payload', () {
     final entry = OfflineFileEntry(fileId: 1, sizeBytes: 1032580);
     expect(entry.frameCount, 51629);

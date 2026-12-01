@@ -35,6 +35,10 @@ import 'device_store.dart';
 import 'export_catalog.dart';
 import 'transcript_store.dart';
 import 'recording.dart';
+import 'recording_time.dart';
+import '../minutes/minutes_client.dart';
+import '../minutes/minutes_link.dart';
+import '../minutes/minutes_token_store.dart';
 import 'moss_jobs.dart';
 
 export 'device_store.dart' show DeviceAuthCredentials;
@@ -43,6 +47,41 @@ export 'recording.dart';
 export '../ai/speech_provider.dart';
 
 enum AppPhase { idle, scanning, connecting, ready, busy }
+
+enum BleTransferStage { downloading, converting }
+
+class BleTransferProgress {
+  const BleTransferProgress({
+    required this.fileId,
+    required this.title,
+    required this.isAuto,
+    required this.stage,
+    required this.receivedBytes,
+    required this.expectedBytes,
+    this.completedCount = 0,
+    this.totalCount = 1,
+  });
+
+  final int fileId;
+  final String title;
+  final bool isAuto;
+  final BleTransferStage stage;
+  final int receivedBytes;
+  final int expectedBytes;
+  final int completedCount;
+  final int totalCount;
+
+  double? get fraction {
+    if (stage == BleTransferStage.converting) return null;
+    if (expectedBytes <= 0) return null;
+    return (receivedBytes / expectedBytes).clamp(0.0, 1.0);
+  }
+
+  int? get percent {
+    final value = fraction;
+    return value == null ? null : (value * 100).floor();
+  }
+}
 
 enum DeviceAuthState {
   unknown,
@@ -70,11 +109,15 @@ class RecorderController extends ChangeNotifier {
     SonioxSttService? sonioxSpeech,
     MossSttService? mossSpeech,
     MossJobStore? mossJobStore,
+    MinutesClient Function()? minutesClientFactory,
     this.recordingShortcutScanTimeout = const Duration(seconds: 30),
   }) : _ble = ble ?? BleService(),
        _appleSpeech = appleSpeech ?? AppleSpeechService(),
        _sonioxStt = sonioxSpeech ?? SonioxSttService(),
        _mossStt = mossSpeech ?? MossSttService(),
+       _minutesClientFactory =
+           minutesClientFactory ??
+           (() => MinutesClient(tokenStore: SecureMinutesTokenStore())),
        _persistedDeviceLoader = persistedDeviceLoader ?? DeviceStore.load,
        _persistAuth = loadPersistedState {
     _subs.add(
@@ -147,6 +190,8 @@ class RecorderController extends ChangeNotifier {
           _fileListPageTimeout?.cancel();
           _loadingFileListPages = false;
           _completeFileRefresh();
+          _blePull.cancel();
+          bleTransferProgress = null;
           unawaited(_realtime.stop());
           realtimeState = const RealtimeStreamState();
           unawaited(_finishStreamStt());
@@ -156,6 +201,9 @@ class RecorderController extends ChangeNotifier {
           if (bound && !_explicitDisconnect && !wifiHandoff) {
             _resetBoundReconnectBackoff();
             unawaited(startScan());
+          }
+          if (!wifiHandoff) {
+            unawaited(BackgroundSyncService.stop());
           }
           _explicitDisconnect = false;
         } else {
@@ -167,6 +215,12 @@ class RecorderController extends ChangeNotifier {
           // forever next to a now-online status pill.
           errorMessage = null;
           _startBatteryPoll();
+          unawaited(
+            BackgroundSyncService.start(
+              title: 'deepsound · $displayDeviceName 已连接',
+              text: '后台保活中 · 保持蓝牙连接与录音同步',
+            ),
+          );
         }
         notifyListeners();
       }),
@@ -529,6 +583,136 @@ class RecorderController extends ChangeNotifier {
     );
   }
 
+  Uri? minutesLinkFor(RecordingReference reference) =>
+      _minutesLinks[_referenceKey(reference)];
+
+  String recordingNoteFor(RecordingReference reference) =>
+      _recordingNotes[_referenceKey(reference)] ?? '';
+
+  Future<void> setRecordingNote(
+    RecordingReference reference,
+    String value,
+  ) async {
+    final note = value.trim();
+    if (note.length > 5000) throw ArgumentError('备注不能超过 5000 字');
+    await _transcriptsLoaded;
+    final key = _referenceKey(reference);
+    if (key == 'path:null') throw StateError('录音保存后才能填写备注');
+    final previous = _recordingNotes[key];
+    if (note.isEmpty) {
+      _recordingNotes.remove(key);
+    } else {
+      _recordingNotes[key] = note;
+    }
+    try {
+      await _persistTranscripts(strict: true);
+    } catch (_) {
+      if (previous == null) {
+        _recordingNotes.remove(key);
+      } else {
+        _recordingNotes[key] = previous;
+      }
+      rethrow;
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> setMinutesLink(RecordingReference reference, Uri? link) async {
+    final canonical = link == null
+        ? null
+        : MinutesTranscriptLink.parse(link.toString());
+    await _transcriptsLoaded;
+    final key = _referenceKey(reference);
+    if (key == 'path:null') throw StateError('录音尚未保存');
+    final previous = _minutesLinks[key];
+    if (canonical == null) {
+      _minutesLinks.remove(key);
+    } else {
+      _minutesLinks[key] = canonical;
+    }
+    try {
+      await _persistTranscripts(strict: true);
+    } catch (_) {
+      if (previous == null) {
+        _minutesLinks.remove(key);
+      } else {
+        _minutesLinks[key] = previous;
+      }
+      rethrow;
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  static String _sanitizeMinutesTitle(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.length <= 80) return cleaned;
+    return cleaned.substring(0, 80).trim();
+  }
+
+  /// Pull title & summary from Minutes, rename the local export to match the
+  /// synced title (when valid/unique), and store the summary in its note.
+  Future<({String? title, String? summary, String? newPath})> syncMinutesText(
+    RecordingReference reference,
+  ) async {
+    final link = minutesLinkFor(reference);
+    final jobId = MinutesTranscriptLink.jobIdFrom(link);
+    if (jobId == null) {
+      throw const MinutesException('请先上传或关联 Minutes 链接');
+    }
+    final client = _minutesClientFactory();
+    MinutesSummary fetched;
+    try {
+      fetched = await client.fetchSummary(jobId);
+    } finally {
+      client.close();
+    }
+
+    final cleanTitle = _sanitizeMinutesTitle(fetched.title);
+    final cleanSummary = fetched.summary.trim();
+    if (cleanTitle.isEmpty && cleanSummary.isEmpty) {
+      throw const MinutesException('Minutes 暂未生成标题或概要，请稍后再试');
+    }
+
+    final view = recordingView(reference);
+    var activePath = view.path;
+    String? updatedTitle;
+    if (cleanTitle.isNotEmpty &&
+        activePath != null &&
+        ExportCatalog.fileIdFromPath(activePath) != null) {
+      try {
+        activePath = await renameLocalExport(activePath, cleanTitle);
+        updatedTitle = cleanTitle;
+      } on StateError catch (error) {
+        if (error.message != '同名文件已存在') rethrow;
+        updatedTitle = cleanTitle;
+      }
+    } else if (cleanTitle.isNotEmpty) {
+      updatedTitle = cleanTitle;
+    }
+
+    if (cleanSummary.isNotEmpty) {
+      final boundedSummary = cleanSummary.length > 4800
+          ? '${cleanSummary.substring(0, 4800).trim()}…'
+          : cleanSummary;
+      final noteRef = RecordingReference(
+        fileId:
+            view.reference.fileId ??
+            (activePath == null ? null : fileIdFromPath(activePath)),
+        path: activePath,
+      );
+      await setRecordingNote(noteRef, boundedSummary);
+    }
+
+    return (
+      title: updatedTitle,
+      summary: cleanSummary.isEmpty ? null : cleanSummary,
+      newPath: activePath,
+    );
+  }
+
   _RecordingSession? _sessionForReference(RecordingReference ref) {
     if (ref.sessionId != null) return _recordingSessions[ref.sessionId];
     final id =
@@ -620,9 +804,9 @@ class RecorderController extends ChangeNotifier {
   }
 
   String _recordingDateTitle(int id) {
-    final date = DateTime.fromMillisecondsSinceEpoch(id * 1000);
-    String pad(int value) => value.toString().padLeft(2, '0');
-    return '${date.year}/${pad(date.month)}/${pad(date.day)} ${pad(date.hour)}:${pad(date.minute)}';
+    final date = recordingDateFromFileId(id);
+    if (date != null) return formatRecordingDateTime(date);
+    return '文件 $id';
   }
 
   bool _isRecordingAudioLocked(int? id, String? path) {
@@ -944,6 +1128,12 @@ class RecorderController extends ChangeNotifier {
     for (final entry in saved.metadata.entries) {
       _transcriptMetadata.putIfAbsent(entry.key, () => entry.value);
     }
+    for (final entry in saved.minutesLinks.entries) {
+      _minutesLinks.putIfAbsent(entry.key, () => Uri.parse(entry.value));
+    }
+    for (final entry in saved.notes.entries) {
+      _recordingNotes.putIfAbsent(entry.key, () => entry.value);
+    }
     for (final entry in saved.translations.entries) {
       final metadata = _transcriptMetadata[entry.key];
       if (metadata?.revision == entry.value.sourceRevision) {
@@ -962,6 +1152,10 @@ class RecorderController extends ChangeNotifier {
       aliasesByFileId: speakerAliasesByFileId,
       metadata: _transcriptMetadata,
       translations: _recordingTranslations,
+      minutesLinks: _minutesLinks.map(
+        (key, value) => MapEntry(key, value.toString()),
+      ),
+      notes: _recordingNotes,
       strict: strict,
     );
   }
@@ -977,13 +1171,19 @@ class RecorderController extends ChangeNotifier {
           _saveLiveRecording(owner, path: s.path);
           final key = _recordingKey(path: s.path);
           _finalizingRecordings.add(key);
-          unawaited(
-            _convertExportToWav(s.path!).whenComplete(() {
+          unawaited(() async {
+            var outPath = s.path!;
+            try {
+              outPath = await _convertExportToWav(s.path!);
+            } finally {
               _finalizingRecordings.remove(key);
-              unawaited(_enqueueMossRecording(owner, s.path!));
+              unawaited(_enqueueMossRecording(owner, outPath));
+              if (!outPath.endsWith('.opus.bin')) {
+                unawaited(_enqueueAutoUploadToMinutes(outPath));
+              }
               notifyListeners();
-            }),
-          );
+            }
+          }());
         }
         notifyListeners();
         return;
@@ -1011,19 +1211,47 @@ class RecorderController extends ChangeNotifier {
       final finishedPath = s.path!;
       final finishedKey = _recordingKey(path: finishedPath);
       _finalizingRecordings.add(finishedKey);
-      unawaited(
-        _convertExportToWav(finishedPath).whenComplete(() {
+      unawaited(() async {
+        var outPath = finishedPath;
+        try {
+          outPath = await _convertExportToWav(finishedPath);
+        } finally {
           _finalizingRecordings.remove(finishedKey);
-          final owner = _sessionForReference(
-            RecordingReference(path: finishedPath),
-          );
+          final owner =
+              _sessionForReference(
+                RecordingReference(fileId: s.fileId, path: outPath),
+              ) ??
+              _currentRecording;
+          if (owner != null && _sttStream == null) {
+            owner.finalizing = false;
+          }
           if (owner?.configuration.provider == SttProvider.moss) {
-            owner!.finalizing = false;
-            unawaited(_enqueueMossRecording(owner, finishedPath));
+            unawaited(_enqueueMossRecording(owner!, outPath));
+          }
+          if (!outPath.endsWith('.opus.bin')) {
+            unawaited(_enqueueAutoUploadToMinutes(outPath));
           }
           notifyListeners();
-        }),
-      );
+          if (!_disposed &&
+              connected &&
+              !recording &&
+              !_loadingFileListPages &&
+              phase == AppPhase.ready) {
+            unawaited(
+              Future<void>.delayed(const Duration(milliseconds: 600), () {
+                if (!_disposed &&
+                    connected &&
+                    !recording &&
+                    !_loadingFileListPages &&
+                    phase == AppPhase.ready) {
+                  return listFiles();
+                }
+                return Future<void>.value();
+              }),
+            );
+          }
+        }
+      }());
       statusMessage =
           '实时录音已保存 ${s.path!.split('/').last}（${(s.bytesReceived / 1024).toStringAsFixed(1)} KB）';
       // Attach any live transcript we already have to this file card.
@@ -1044,8 +1272,29 @@ class RecorderController extends ChangeNotifier {
         }
       }
     } else if (wasActive && !s.active) {
+      if (_sttStream == null) {
+        _currentRecording?.finalizing = false;
+      }
       unawaited(_finishStreamStt(bindPath: s.path));
       _scheduleAutoTransferMissing();
+      if (!_disposed &&
+          connected &&
+          !recording &&
+          !_loadingFileListPages &&
+          phase == AppPhase.ready) {
+        unawaited(
+          Future<void>.delayed(const Duration(milliseconds: 500), () {
+            if (!_disposed &&
+                connected &&
+                !recording &&
+                !_loadingFileListPages &&
+                phase == AppPhase.ready) {
+              return listFiles();
+            }
+            return Future<void>.value();
+          }),
+        );
+      }
     }
     notifyListeners();
   }
@@ -1595,6 +1844,11 @@ class RecorderController extends ChangeNotifier {
     if (!v) {
       sttMode = SttDisplayMode.transcription;
       if (!_liveProcessing) _resetTranslationTurns();
+      _minutesAutoUploadQueue.clear();
+      minutesAutoUploadStatus = null;
+      minutesAutoUploadError = null;
+    } else {
+      minutesAutoUploadError = null;
     }
     notifyListeners();
     unawaited(_persistSettings());
@@ -1789,12 +2043,6 @@ class RecorderController extends ChangeNotifier {
     transcriptPartial = null;
     transcriptError = null;
     transcribing = _fileJobKey != null;
-    if (config.enabled && !_isConfigured(config)) {
-      transcriptError = config.provider == SttProvider.apple
-          ? '请在设置中选择并下载录音语言，下次录音生效'
-          : '请在设置中配置 ${config.provider.label}，下次录音生效';
-      _currentRecording?.error = transcriptError;
-    }
     _resetTranslationTurns();
     _lastSttBytes = 0;
     _lastSttAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -2217,6 +2465,7 @@ class RecorderController extends ChangeNotifier {
 
   final BleService _ble;
   final PersistedDeviceLoader _persistedDeviceLoader;
+  final MinutesClient Function() _minutesClientFactory;
   final Duration recordingShortcutScanTimeout;
   late final Future<void> _settingsLoaded;
   bool _settingsReady = false;
@@ -2234,9 +2483,15 @@ class RecorderController extends ChangeNotifier {
   Completer<void>? _autoTransferDone;
   bool _autoTransferYieldRequested = false;
   int? _autoDownloadingFileId;
+  BleTransferProgress? bleTransferProgress;
+  final Set<int> _incompleteLocalFileIds = {};
   bool get autoTransferActive => _autoTransferRunning;
   int? get activeBleDownloadFileId =>
       downloadingFileId ?? _autoDownloadingFileId;
+  bool isDeviceFileCompleteLocally(int fileId) =>
+      localPathFor(fileId) != null &&
+      !_incompleteLocalFileIds.contains(fileId) &&
+      activeBleDownloadFileId != fileId;
   bool get canDownloadOverBle =>
       connected &&
       !_liveProcessing &&
@@ -2250,8 +2505,26 @@ class RecorderController extends ChangeNotifier {
       phase == AppPhase.busy && !_autoTransferRunning;
   RealtimeStreamState realtimeState = const RealtimeStreamState();
 
+  final List<String> _minutesAutoUploadQueue = [];
+  final Set<String> _minutesAutoUploadingPaths = {};
+  bool _minutesAutoUploadRunning = false;
+  String? minutesAutoUploadStatus;
+  String? minutesAutoUploadError;
+  bool get minutesAutoUploadActive => _minutesAutoUploadRunning;
+  bool isAutoUploadingToMinutes(String path) =>
+      _minutesAutoUploadingPaths.contains(path);
+
+  void cancelBleTransfer() {
+    if (!_autoTransferRunning && downloadingFileId == null) return;
+    if (_autoTransferRunning) _autoTransferYieldRequested = true;
+    _blePull.cancel();
+    bleTransferProgress = null;
+    statusMessage = '已取消传输';
+    notifyListeners();
+  }
+
   /// Near-realtime AI transcription (PCM WS stream + Ogg batch fallback).
-  bool autoTranscribe = true;
+  bool autoTranscribe = false;
 
   String transcriptLanguage = 'auto';
   SttDisplayMode sttMode = SttDisplayMode.transcription;
@@ -2293,6 +2566,8 @@ class RecorderController extends ChangeNotifier {
   _SpeechConfiguration? _liveConfiguration;
   final Map<String, TranscriptMetadata> _transcriptMetadata = {};
   final Map<String, RecordingTranslation> _recordingTranslations = {};
+  final Map<String, Uri> _minutesLinks = {};
+  final Map<String, String> _recordingNotes = {};
   final Map<String, String> _recordingErrors = {};
   final Set<String> _finalizingRecordings = {};
   int _fileJobRevision = 0;
@@ -2626,14 +2901,20 @@ class RecorderController extends ChangeNotifier {
     notifyListeners();
     // Start while the activity is visible. Android 12+ restricts launching a
     // foreground service after the app has already entered the background.
-    await BackgroundSyncService.start();
+    await BackgroundSyncService.start(
+      title: 'deepsound · ${d.displayName} 连接中',
+      text: '正在建立蓝牙连接并启用后台保活…',
+    );
     bool? shortcutResult;
     String? shortcutFailure;
     try {
       await _ble.connect(d.id, serviceUuidHint: d.serviceUuid);
       // Retry after GATT is ready in case Android initially rejected the
       // connected-device service before Bluetooth permission settled.
-      await BackgroundSyncService.start();
+      await BackgroundSyncService.start(
+        title: 'deepsound · ${d.displayName} 已连接',
+        text: '后台保活中 · 保持蓝牙连接与录音同步',
+      );
       connected = true;
       phase = AppPhase.ready;
       statusMessage = '已连接';
@@ -2707,6 +2988,8 @@ class RecorderController extends ChangeNotifier {
     _scanTimeoutTimer?.cancel();
     _postBindFileRefreshTimer?.cancel();
     _stopBatteryPoll();
+    _blePull.cancel();
+    bleTransferProgress = null;
     await _wifi.cancel();
     await stopPlayback();
     if (info != null) lastKnownInfo = info;
@@ -3109,13 +3392,14 @@ class RecorderController extends ChangeNotifier {
         }
       }
     } else {
+      final hardwareStop = status == 0 || (status == 2 && source != 'app_pause');
       _snapshotLiveText();
       _currentRecording?.active = false;
-      _currentRecording?.paused = status == 2;
-      if (status == 0) _currentRecording?.ended = true;
+      _currentRecording?.paused = status == 2 && !hardwareStop;
+      if (hardwareStop) _currentRecording?.ended = true;
       _currentRecording?.finalizing =
-          status == 0 && (realtimeState.active || _sttStream != null);
-      final label = status == 2 ? '已暂停' : '已停止录音';
+          hardwareStop && (realtimeState.active || _sttStream != null);
+      final label = status == 2 && !hardwareStop ? '已暂停' : '已停止录音';
       if (durationSec != null && durationSec > 0) {
         statusMessage = '$label（${durationSec}s）';
       } else {
@@ -3134,21 +3418,46 @@ class RecorderController extends ChangeNotifier {
           _sttStream?.finalizeUtterance();
         } catch (_) {}
       }
-      if (status == 0 && !realtimeState.active) {
+      if (hardwareStop && !realtimeState.active) {
         final owner = _currentRecording;
         if (owner?.path != null) {
           unawaited(_enqueueMossRecording(owner!, owner.path!));
         }
       }
-      // Refresh inventory after hardware/app stop so Files tab shows the clip.
-      if (status == 0 && connected) {
-        unawaited(listFiles());
+      // Refresh inventory after hardware/app stop so Files tab shows the clip
+      // and auto-transfer can download + auto-upload to Minutes if needed.
+      if (hardwareStop && connected) {
+        unawaited(
+          Future<void>.delayed(
+            Duration(milliseconds: status == 0 ? 0 : 500),
+            () {
+              if (!_disposed &&
+                  connected &&
+                  !recording &&
+                  !_loadingFileListPages &&
+                  phase != AppPhase.busy) {
+                return listFiles();
+              }
+              return Future<void>.value();
+            },
+          ),
+        );
       }
     }
     debugPrint(
       '[Record] status=$status active=$active src=$source '
       'fileId=$fileId was=$wasRecording',
     );
+    if (connected) {
+      unawaited(
+        BackgroundSyncService.update(
+          title: 'deepsound · $displayDeviceName 已连接',
+          text: active
+              ? '录音中 · 正在同步音频数据'
+              : '后台保活中 · 保持蓝牙连接与录音同步',
+        ),
+      );
+    }
     notifyListeners();
   }
 
@@ -3262,7 +3571,7 @@ class RecorderController extends ChangeNotifier {
         isExporting ||
         needsWifiJoin ||
         downloadingFileId != null ||
-        phase == AppPhase.busy ||
+        blocksRecordingControl ||
         phase == AppPhase.connecting) {
       return Future<void>.value();
     }
@@ -3276,6 +3585,8 @@ class RecorderController extends ChangeNotifier {
     });
     unawaited(() async {
       try {
+        if (autoTransferActive) await _yieldAutoTransfer();
+        if (!identical(_fileRefreshDone, done)) return;
         if (!_loadingFileListPages) await listFiles();
         if (!identical(_fileRefreshDone, done)) return;
         if (!connected || errorMessage != null) {
@@ -3411,9 +3722,21 @@ class RecorderController extends ChangeNotifier {
     notifyListeners();
     var exported = 0;
     final failed = <int>[];
+    var highPriorityEnabled = false;
     try {
       await _loadLocalExports(notify: false);
       final completeIds = await _completeLocalExportIds(files);
+      _incompleteLocalFileIds
+        ..clear()
+        ..addAll(
+          files
+              .where(
+                (f) =>
+                    localPathFor(f.fileId) != null &&
+                    !completeIds.contains(f.fileId),
+              )
+              .map((f) => f.fileId),
+        );
       final missing = ExportCatalog.unexportedNewestFirst(files, completeIds);
       if (_shouldYieldAutoTransfer) return;
       if (missing.isEmpty) {
@@ -3424,18 +3747,37 @@ class RecorderController extends ChangeNotifier {
       if (!encryptReady) await establishEncryptSession();
       if (_shouldYieldAutoTransfer) return;
       phase = AppPhase.busy;
+      await _ble.setHighPriorityConnection(true);
+      highPriorityEnabled = true;
 
+      final deviceIds = files.map((f) => f.fileId).toSet();
       for (final file in missing) {
         if (_shouldYieldAutoTransfer) break;
         _autoDownloadingFileId = file.fileId;
         String progressMessage([String progress = '']) {
-          final deviceIds = files.map((file) => file.fileId).toSet();
           final completed = deviceIds.intersection(completeIds).length;
           return '自动传输 $completed/${deviceIds.length}$progress · ${file.title}';
         }
 
         var lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
         try {
+          final initialCompleted = deviceIds.intersection(completeIds).length;
+          bleTransferProgress = BleTransferProgress(
+            fileId: file.fileId,
+            title: file.title,
+            isAuto: true,
+            stage: BleTransferStage.downloading,
+            receivedBytes: 0,
+            expectedBytes: file.payloadBytes,
+            completedCount: initialCompleted,
+            totalCount: deviceIds.length,
+          );
+          unawaited(
+            BackgroundSyncService.update(
+              title: 'deepsound · 正在自动传输 ($initialCompleted/${deviceIds.length})',
+              text: file.title,
+            ),
+          );
           statusMessage = progressMessage();
           notifyListeners();
           final rawPath = await _blePull.pullFile(
@@ -3448,6 +3790,17 @@ class RecorderController extends ChangeNotifier {
                 return;
               }
               lastProgressAt = now;
+              final completed = deviceIds.intersection(completeIds).length;
+              bleTransferProgress = BleTransferProgress(
+                fileId: file.fileId,
+                title: file.title,
+                isAuto: true,
+                stage: BleTransferStage.downloading,
+                receivedBytes: received,
+                expectedBytes: expected,
+                completedCount: completed,
+                totalCount: deviceIds.length,
+              );
               final progress = expected > 0
                   ? ' ${(received * 100 / expected).clamp(0, 100).floor()}%'
                   : '';
@@ -3455,10 +3808,29 @@ class RecorderController extends ChangeNotifier {
               notifyListeners();
             },
           );
+          if (!_shouldYieldAutoTransfer) {
+            final completed = deviceIds.intersection(completeIds).length;
+            bleTransferProgress = BleTransferProgress(
+              fileId: file.fileId,
+              title: file.title,
+              isAuto: true,
+              stage: BleTransferStage.converting,
+              receivedBytes: file.payloadBytes,
+              expectedBytes: file.payloadBytes,
+              completedCount: completed,
+              totalCount: deviceIds.length,
+            );
+            statusMessage = '正在保存音频 · ${file.title}';
+            notifyListeners();
+          }
           final path = await _convertExportToWav(rawPath, register: false);
           _registerExportedPaths([path]);
+          _incompleteLocalFileIds.remove(file.fileId);
           completeIds.add(file.fileId);
           exported++;
+          if (!path.endsWith('.opus.bin')) {
+            unawaited(_enqueueAutoUploadToMinutes(path));
+          }
           if (!_shouldYieldAutoTransfer) statusMessage = progressMessage();
           notifyListeners();
         } on BleFilePullCancelled {
@@ -3484,6 +3856,18 @@ class RecorderController extends ChangeNotifier {
             : '自动传输未完成';
       }
     } finally {
+      if (highPriorityEnabled) {
+        await _ble.setHighPriorityConnection(false);
+      }
+      if (connected && !recording) {
+        unawaited(
+          BackgroundSyncService.update(
+            title: 'deepsound · $displayDeviceName 已连接',
+            text: '后台保活中 · 保持蓝牙连接与录音同步',
+          ),
+        );
+      }
+      bleTransferProgress = null;
       _autoDownloadingFileId = null;
       _autoTransferRunning = false;
       _autoTransferDone = null;
@@ -3532,10 +3916,12 @@ class RecorderController extends ChangeNotifier {
     statusMessage = '正在下载 ${file.title}…';
     notifyListeners();
     var lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
+    var highPriorityEnabled = false;
     try {
       await _yieldAutoTransfer();
       // The auto transfer may have finished this file while yielding.
       if ((await _completeLocalExportIds([file])).contains(file.fileId)) {
+        _incompleteLocalFileIds.remove(file.fileId);
         statusMessage = '已下载 ${file.title}';
         return;
       }
@@ -3543,6 +3929,16 @@ class RecorderController extends ChangeNotifier {
       if (!connected || !_ble.isConnected || _liveProcessing) return;
 
       phase = AppPhase.busy;
+      await _ble.setHighPriorityConnection(true);
+      highPriorityEnabled = true;
+      bleTransferProgress = BleTransferProgress(
+        fileId: file.fileId,
+        title: file.title,
+        isAuto: false,
+        stage: BleTransferStage.downloading,
+        receivedBytes: 0,
+        expectedBytes: file.payloadBytes,
+      );
       notifyListeners();
       final rawPath = await _blePull.pullFile(
         file,
@@ -3553,6 +3949,14 @@ class RecorderController extends ChangeNotifier {
             return;
           }
           lastProgressAt = now;
+          bleTransferProgress = BleTransferProgress(
+            fileId: file.fileId,
+            title: file.title,
+            isAuto: false,
+            stage: BleTransferStage.downloading,
+            receivedBytes: received,
+            expectedBytes: expected,
+          );
           final progress = expected > 0
               ? ' ${(received * 100 / expected).clamp(0, 100).floor()}%'
               : '';
@@ -3560,8 +3964,22 @@ class RecorderController extends ChangeNotifier {
           notifyListeners();
         },
       );
+      bleTransferProgress = BleTransferProgress(
+        fileId: file.fileId,
+        title: file.title,
+        isAuto: false,
+        stage: BleTransferStage.converting,
+        receivedBytes: file.payloadBytes,
+        expectedBytes: file.payloadBytes,
+      );
+      statusMessage = '正在保存音频 · ${file.title}';
+      notifyListeners();
       final path = await _convertExportToWav(rawPath, register: false);
       _registerExportedPaths([path]);
+      _incompleteLocalFileIds.remove(file.fileId);
+      if (!path.endsWith('.opus.bin')) {
+        unawaited(_enqueueAutoUploadToMinutes(path));
+      }
       statusMessage = '已下载 ${file.title}';
     } on BleFilePullCancelled {
       statusMessage = '已取消下载';
@@ -3569,10 +3987,111 @@ class RecorderController extends ChangeNotifier {
       errorMessage = '下载失败，请重新连接设备后重试';
       statusMessage = '下载失败';
     } finally {
+      if (highPriorityEnabled) {
+        await _ble.setHighPriorityConnection(false);
+      }
+      if (connected && !recording) {
+        unawaited(
+          BackgroundSyncService.update(
+            title: 'deepsound · $displayDeviceName 已连接',
+            text: '后台保活中 · 保持蓝牙连接与录音同步',
+          ),
+        );
+      }
+      bleTransferProgress = null;
       downloadingFileId = null;
       phase = connected ? AppPhase.ready : AppPhase.idle;
       notifyListeners();
       _scheduleAutoTransferMissing();
+    }
+  }
+
+  Future<void> _enqueueAutoUploadToMinutes(String path) async {
+    if (_disposed || !autoTranscribe) return;
+    if (path.endsWith('.opus.bin')) return;
+    if (minutesLinkFor(RecordingReference(path: path)) != null) return;
+    if (_minutesAutoUploadQueue.contains(path) ||
+        _minutesAutoUploadingPaths.contains(path)) {
+      return;
+    }
+    _minutesAutoUploadQueue.add(path);
+    await _drainMinutesAutoUploadQueue();
+  }
+
+  Future<void> _drainMinutesAutoUploadQueue() async {
+    if (_disposed || _minutesAutoUploadRunning) return;
+    _minutesAutoUploadRunning = true;
+    final client = _minutesClientFactory();
+    notifyListeners();
+    try {
+      final signedIn = await client.hasSession.catchError((_) => false);
+      if (!signedIn) {
+        _minutesAutoUploadQueue.clear();
+        minutesAutoUploadStatus = null;
+        minutesAutoUploadError =
+            '自动转写已开启，请先点击录音「上传 Minutes」完成一次登录后自动上传';
+        notifyListeners();
+        return;
+      }
+
+      while (!_disposed && autoTranscribe && _minutesAutoUploadQueue.isNotEmpty) {
+        final path = _minutesAutoUploadQueue.removeAt(0);
+        if (minutesLinkFor(RecordingReference(path: path)) != null) continue;
+        final file = File(path);
+        if (!await file.exists()) continue;
+
+        final title = recordingView(RecordingReference(path: path)).title;
+        _minutesAutoUploadingPaths.add(path);
+        minutesAutoUploadError = null;
+        minutesAutoUploadStatus = '正在自动上传至 Minutes · $title';
+        notifyListeners();
+
+        var lastPercent = -1;
+        try {
+          final receipt = await client.upload(
+            file,
+            recordedAt: recordingDateFromFileId(ExportCatalog.fileIdFromPath(path)),
+            onProgress: (sent, total) {
+              if (_disposed || total <= 0) return;
+              final percent = (sent * 100 / total).clamp(0, 100).floor();
+              if (percent != lastPercent) {
+                lastPercent = percent;
+                minutesAutoUploadStatus =
+                    '正在自动上传至 Minutes $percent% · $title';
+                notifyListeners();
+              }
+            },
+          );
+          if (_disposed) break;
+          await setMinutesLink(
+            RecordingReference(path: path),
+            receipt.transcriptUrl,
+          );
+          minutesAutoUploadStatus = '已自动上传至 Minutes · $title';
+        } on MinutesCancelled {
+          break;
+        } catch (error) {
+          final msg = error is MinutesException
+              ? error.message
+              : '请检查网络后重试';
+          minutesAutoUploadError = '自动上传 Minutes 失败：$msg';
+          logs = ['AUTO UPLOAD $path failed: $error', ...logs].take(80).toList();
+          final stillSignedIn =
+              await client.hasSession.catchError((_) => false);
+          if (!stillSignedIn) {
+            _minutesAutoUploadQueue.clear();
+            break;
+          }
+        } finally {
+          _minutesAutoUploadingPaths.remove(path);
+          notifyListeners();
+        }
+      }
+    } finally {
+      _minutesAutoUploadingPaths.clear();
+      _minutesAutoUploadRunning = false;
+      client.close();
+      notifyListeners();
     }
   }
 
@@ -3786,6 +4305,8 @@ class RecorderController extends ChangeNotifier {
         await _mossJobs.discard(key);
         _transcriptMetadata.remove(key);
         _recordingTranslations.remove(key);
+        _minutesLinks.remove(key);
+        _recordingNotes.remove(key);
         _recordingErrors.remove(key);
         _recordingSessions.removeWhere(
           (_, session) =>
@@ -3847,6 +4368,20 @@ class RecorderController extends ChangeNotifier {
       targetPath,
     );
 
+    final oldKey = _recordingKey(path: path);
+    final newKey = _recordingKey(path: targetPath);
+    if (oldKey != newKey) {
+      final link = _minutesLinks.remove(oldKey);
+      if (link != null) _minutesLinks[newKey] = link;
+      final note = _recordingNotes.remove(oldKey);
+      if (note != null) _recordingNotes[newKey] = note;
+      final meta = _transcriptMetadata.remove(oldKey);
+      if (meta != null) _transcriptMetadata[newKey] = meta;
+      final tr = _recordingTranslations.remove(oldKey);
+      if (tr != null) _recordingTranslations[newKey] = tr;
+      final err = _recordingErrors.remove(oldKey);
+      if (err != null) _recordingErrors[newKey] = err;
+    }
     final transcript = transcriptsByPath.remove(path);
     if (transcript != null) transcriptsByPath[targetPath] = transcript;
     final aliases = speakerAliasesByPath.remove(path);
@@ -4111,6 +4646,12 @@ class RecorderController extends ChangeNotifier {
       notifyListeners();
       return null;
     }
+    await _yieldAutoTransfer();
+    if (!_ble.isConnected) {
+      errorMessage = '请先通过 BLE 连接';
+      notifyListeners();
+      return null;
+    }
     final targets =
         (selectedFileIds.isNotEmpty ? selectedUnexportedFiles : unexportedFiles)
             .where(
@@ -4213,6 +4754,13 @@ class RecorderController extends ChangeNotifier {
         );
       }
       _registerExportedPaths(paths);
+      for (final path in paths) {
+        final id = fileIdFromPath(path);
+        if (id != null) _incompleteLocalFileIds.remove(id);
+        if (!path.endsWith('.opus.bin')) {
+          unawaited(_enqueueAutoUploadToMinutes(path));
+        }
+      }
       _pendingExportTargets = [];
       phase = connected ? AppPhase.ready : AppPhase.idle;
       statusMessage = paths.isEmpty
@@ -4455,6 +5003,11 @@ class RecorderController extends ChangeNotifier {
   }
 
   void _onPacket(DecodedPacket p) {
+    if ((p.cmdType == RxCmd.transportType ||
+            p.cmdType == RxCmd.transportTypeAlt) &&
+        (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId)) {
+      return;
+    }
     // Device info family (type 0x01)
     if (p.cmdType == RxCmd.deviceInfoType) {
       if (p.cmdId == RxCmd.deviceInfoId) {
@@ -4734,6 +5287,7 @@ class RecorderController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _minutesAutoUploadQueue.clear();
     _completeFileRefresh();
     _fileJobRevision++;
     _capabilityRevision++;

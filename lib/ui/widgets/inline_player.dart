@@ -4,8 +4,9 @@ import 'package:provider/provider.dart';
 import '../../audio/recording_highlights.dart';
 import '../../state/recorder_controller.dart';
 import '../../theme/app_theme.dart';
+import 'widgets.dart';
 
-/// Compact play controls for a **local** exported file.
+/// Pure Misty-Purple playback bar for a **local** exported file.
 class InlinePlayer extends StatefulWidget {
   const InlinePlayer({super.key, required this.path, this.fileId});
 
@@ -77,40 +78,78 @@ class _InlinePlayerState extends State<InlinePlayer> {
                   marks.isEmpty) {
                 return const SizedBox.shrink();
               }
-              return SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    const Text('重点标记'),
-                    for (final offset in marks)
-                      TextButton(
-                        onPressed: canSeek
-                            ? () => c.seekTo(Duration(milliseconds: offset))
-                            : null,
-                        child: Text(
-                          '${_fmt(Duration(milliseconds: offset))}.'
-                          '${(offset % 1000 ~/ 10).toString().padLeft(2, '0')}',
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      const Text(
+                        '重点标记',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textSecondary,
                         ),
                       ),
-                  ],
+                      const SizedBox(width: 8),
+                      for (final offset in marks) ...[
+                        Material(
+                          color: AppColors.accentSoft,
+                          borderRadius: BorderRadius.circular(999),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: canSeek
+                                ? () => c.seekTo(Duration(milliseconds: offset))
+                                : null,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              child: Text(
+                                '${_fmt(Duration(milliseconds: offset))}.'
+                                '${(offset % 1000 ~/ 10).toString().padLeft(2, '0')}',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.accent,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                    ],
+                  ),
                 ),
               );
             },
           ),
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 3,
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-            overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-            activeTrackColor: AppColors.accent,
-            inactiveTrackColor: AppColors.border,
-            thumbColor: AppColors.accent,
-            overlayColor: AppColors.accent.withValues(alpha: 0.12),
+        Center(
+          child: Text(
+            loaded ? '${_fmt(c.position)} / ${_fmt(c.duration)}' : '00:00',
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
           ),
-          child: Slider(
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            value: progress,
-            onChanged: canSeek
+        ),
+        const SizedBox(height: 6),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: NeedleWaveform(
+            barCount: 44,
+            height: 36,
+            progress: progress,
+            activeColor: AppColors.accent,
+            inactiveColor: AppColors.border,
+            playheadColor: AppColors.highlightPurple,
+            onSeek: canSeek
                 ? (v) {
                     final totalMs = c.duration.inMilliseconds > 0
                         ? c.duration.inMilliseconds
@@ -120,36 +159,51 @@ class _InlinePlayerState extends State<InlinePlayer> {
                 : null,
           ),
         ),
-        Row(
+        const SizedBox(height: 10),
+        Wrap(
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 8,
           children: [
-            Text(
-              loaded ? _fmt(c.position) : '00:00',
-              style: const TextStyle(
-                fontSize: 11,
-                color: AppColors.textSecondary,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
+            _StepSeekPill(
+              label: '-5s',
+              tooltip: '后退 5 秒',
+              onPressed: canSeek
+                  ? () => c.seekBy(const Duration(seconds: -5))
+                  : null,
             ),
-            if (loaded) ...[
-              const Spacer(),
-              Text(
-                _fmt(c.duration),
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: AppColors.textSecondary,
-                  fontFeatures: [FontFeature.tabularFigures()],
+            Material(
+              color: AppColors.obsidian,
+              shape: const CircleBorder(),
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: () => c.playExported(path, fileId: fileId),
+                child: Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: AppColors.floatShadow,
+                  ),
+                  child: Tooltip(
+                    message: playing ? '暂停播放' : '播放录音',
+                    child: Icon(
+                      playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 28,
+                    ),
+                  ),
                 ),
               ),
-            ],
-          ],
-        ),
-        const SizedBox(height: 4),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
+            ),
+            _StepSeekPill(
+              label: '+5s',
+              tooltip: '前进 5 秒',
+              onPressed: canSeek
+                  ? () => c.seekBy(const Duration(seconds: 5))
+                  : null,
+            ),
             PopupMenuButton<double>(
               tooltip: '播放速度',
               initialValue: c.playbackSpeed,
@@ -159,12 +213,17 @@ class _InlinePlayerState extends State<InlinePlayer> {
                   PopupMenuItem(value: speed, child: Text(_speedLabel(speed))),
               ],
               child: Container(
-                constraints: const BoxConstraints(minWidth: 72, minHeight: 48),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
+                constraints: const BoxConstraints(minWidth: 64, minHeight: 38),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
-                  color: AppColors.bgElevated,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppColors.border),
+                  color: AppColors.accentSoft,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: AppColors.accent.withValues(alpha: 0.16),
+                  ),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -172,58 +231,21 @@ class _InlinePlayerState extends State<InlinePlayer> {
                     Text(
                       _speedLabel(c.playbackSpeed),
                       style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12.5,
+                        color: AppColors.accent,
+                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
-                    const Icon(Icons.expand_more_rounded, size: 20),
+                    const SizedBox(width: 2),
+                    const Icon(
+                      Icons.expand_more_rounded,
+                      size: 16,
+                      color: AppColors.accent,
+                    ),
                   ],
                 ),
               ),
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                _IconBtn(
-                  icon: Icons.replay_5_rounded,
-                  tooltip: '后退 5 秒',
-                  onPressed: canSeek
-                      ? () => c.seekBy(const Duration(seconds: -5))
-                      : null,
-                ),
-                const SizedBox(width: 2),
-                Material(
-                  color: AppColors.accent,
-                  shape: const CircleBorder(),
-                  child: InkWell(
-                    customBorder: const CircleBorder(),
-                    onTap: () => c.playExported(path, fileId: fileId),
-                    child: SizedBox(
-                      width: 52,
-                      height: 52,
-                      child: Tooltip(
-                        message: playing ? '暂停播放' : '播放录音',
-                        child: Icon(
-                          playing
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          color: Colors.white,
-                          size: 28,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                _IconBtn(
-                  icon: Icons.forward_5_rounded,
-                  tooltip: '前进 5 秒',
-                  onPressed: canSeek
-                      ? () => c.seekBy(const Duration(seconds: 5))
-                      : null,
-                ),
-              ],
             ),
           ],
         ),
@@ -232,22 +254,43 @@ class _InlinePlayerState extends State<InlinePlayer> {
   }
 }
 
-class _IconBtn extends StatelessWidget {
-  const _IconBtn({required this.icon, required this.tooltip, this.onPressed});
+class _StepSeekPill extends StatelessWidget {
+  const _StepSeekPill({
+    required this.label,
+    required this.tooltip,
+    this.onPressed,
+  });
 
-  final IconData icon;
+  final String label;
   final String tooltip;
   final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onPressed != null;
     return Tooltip(
       message: tooltip,
-      child: IconButton(
-        onPressed: onPressed,
-        icon: Icon(icon, size: 30),
-        color: onPressed == null ? AppColors.textMuted : AppColors.textPrimary,
-        constraints: const BoxConstraints(minWidth: 52, minHeight: 52),
+      child: Material(
+        color: Colors.white.withValues(alpha: enabled ? 0.94 : 0.65),
+        shape: StadiumBorder(
+          side: BorderSide(color: AppColors.border),
+        ),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: onPressed,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: enabled ? AppColors.textPrimary : AppColors.textMuted,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

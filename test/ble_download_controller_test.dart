@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:anker_recorder/ble/ble_service.dart';
+import 'package:anker_recorder/minutes/minutes_client.dart';
 import 'package:anker_recorder/protocol/frame.dart';
 import 'package:anker_recorder/protocol/models.dart';
 import 'package:anker_recorder/state/recorder_controller.dart';
@@ -155,6 +156,151 @@ void main() {
 
     expect(controller.files.map((f) => f.fileId), [103, 102]);
   });
+
+  test(
+    'auto transfer uploads downloaded recording to Minutes only when autoTranscribe is enabled',
+    () async {
+      final localBle = _Ble();
+      final uploads = <String>[];
+      final fakeClient = _FakeMinutesClient(
+        signedIn: true,
+        onUpload: (path) => uploads.add(path),
+      );
+      final autoController = RecorderController(
+        loadPersistedState: false,
+        ble: localBle,
+        minutesClientFactory: () => fakeClient,
+      )
+        ..connected = true
+        ..encryptReady = true
+        ..phase = AppPhase.ready
+        ..autoTranscribe = true;
+      addTearDown(() async {
+        autoController.autoRealtime = false;
+        localBle.finish();
+        await _until(
+          () =>
+              !autoController.autoTransferActive &&
+              autoController.downloadingFileId == null &&
+              !autoController.minutesAutoUploadActive,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+        autoController.dispose();
+      });
+
+      await autoController.listFiles();
+      localBle.filePage([201]);
+      await _until(() => localBle.downloads.contains(201));
+      expect(autoController.bleTransferProgress?.fileId, 201);
+      localBle.finish();
+
+      await _until(
+        () =>
+            uploads.length == 1 &&
+            autoController.minutesLinkFor(
+                  RecordingReference(path: uploads.single),
+                ) !=
+                null,
+      );
+      expect(autoController.bleTransferProgress, isNull);
+      expect(
+        autoController
+            .minutesLinkFor(RecordingReference(path: uploads.single))
+            ?.path,
+        '/t/mock-201',
+      );
+
+      // When autoTranscribe is disabled, subsequent downloads must not upload.
+      autoController.setAutoTranscribe(false);
+      localBle.filePage([202, 201]);
+      await _until(() => localBle.downloads.contains(202));
+      localBle.finish();
+      await _until(
+        () =>
+            !autoController.autoTransferActive &&
+            autoController.localPathFor(202) != null,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(uploads, hasLength(1));
+    },
+  );
+
+  test(
+    'hardware stop finalizes live recording without Soniox error and auto-uploads to Minutes',
+    () async {
+      final localBle = _Ble();
+      final uploads = <String>[];
+      final fakeClient = _FakeMinutesClient(
+        signedIn: true,
+        onUpload: (path) => uploads.add(path),
+      );
+      final liveController = RecorderController(
+        loadPersistedState: false,
+        ble: localBle,
+        minutesClientFactory: () => fakeClient,
+      )
+        ..connected = true
+        ..encryptReady = true
+        ..phase = AppPhase.ready
+        ..autoTranscribe = true;
+      addTearDown(() async {
+        liveController.autoRealtime = false;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        liveController.dispose();
+      });
+
+      // Start hardware recording via 0x1A/0x06 (fileId = 301).
+      localBle._packets.add(
+        DecodedPacket(
+          raw: Uint8List(0),
+          statusByte: 1,
+          cmdType: 0x1A,
+          cmdId: 0x06,
+          payload: Uint8List.fromList(u32Le(301)),
+        ),
+      );
+      await _until(() => liveController.recording && liveController.realtimeState.active);
+      expect(liveController.transcriptError, isNull);
+      final liveView = liveController.recordingView(
+        const RecordingReference(fileId: 301),
+      );
+      expect(liveView.error, isNull);
+
+      // Deliver a live audio slice, then stop via hardware button (0x18/0x82 = 2)
+      // plus 0x1A/0x0A file done.
+      final rawSlice = Uint8List(175)..fillRange(14, 174, 1);
+      localBle._emit(0x08, rawSlice);
+      await _until(() => liveController.realtimeState.bytesReceived > 0);
+
+      localBle._packets.add(
+        DecodedPacket(
+          raw: Uint8List(0),
+          statusByte: 1,
+          cmdType: 0x18,
+          cmdId: 0x82,
+          payload: Uint8List.fromList(const [0x02]),
+        ),
+      );
+      localBle._emit(0x0A, Uint8List(10));
+
+      await _until(
+        () =>
+            !liveController.recording &&
+            !liveController.realtimeState.active &&
+            uploads.length == 1 &&
+            !liveController
+                .recordingView(RecordingReference(path: uploads.single))
+                .audioLocked,
+      );
+      expect(liveController.transcriptError, isNull);
+      expect(
+        liveController
+            .minutesLinkFor(RecordingReference(path: uploads.single))
+            ?.path,
+        '/t/mock-201',
+      );
+    },
+  );
 }
 
 Future<void> _until(bool Function() ready) async {
@@ -243,4 +389,43 @@ class _Ble extends BleService {
 
   @override
   Future<void> dispose() => _packets.close();
+}
+
+class _MemoryTokenStore implements MinutesTokenStore {
+  Map<String, dynamic>? _token = {'access_token': 'ok'};
+
+  @override
+  Future<void> clear() async => _token = null;
+
+  @override
+  Future<Map<String, dynamic>?> read() async => _token;
+
+  @override
+  Future<void> write(Map<String, dynamic> token) async => _token = token;
+}
+
+class _FakeMinutesClient extends MinutesClient {
+  _FakeMinutesClient({required this.signedIn, required this.onUpload})
+    : super(tokenStore: _MemoryTokenStore());
+
+  final bool signedIn;
+  final void Function(String path) onUpload;
+
+  @override
+  Future<bool> get hasSession async => signedIn;
+
+  @override
+  Future<MinutesUploadReceipt> upload(
+    File file, {
+    DateTime? recordedAt,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    onProgress?.call(100, 100);
+    onUpload(file.path);
+    return MinutesUploadReceipt(
+      id: 'mock-201',
+      url: MinutesClient.baseUri.resolve('/t/mock-201'),
+      duplicate: false,
+    );
+  }
 }

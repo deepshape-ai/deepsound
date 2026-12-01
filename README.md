@@ -62,6 +62,30 @@ flutter run -d android
 
 ## 构建
 
+### Android 录音分享与 Minutes
+
+Android 包名为 `com.deepshape.deepsound`。录音详情的分享按钮和本地录音的
+“分享所选”都会打开自定义面板：
+
+- **上传至 Minutes**：首次通过手机浏览器飞书登录，核对授权码后返回 App；
+  App 直接上传音频，展示进度和稿件链接。支持批量上传，重试跳过已确认成功的录音。
+- **系统分享**：保留音频及已有逐字稿的分享、保存能力。
+
+手机端实现服务官方 [`upload.py`](https://minutes.deepshape.cn/upload.py) 的
+设备 OAuth（`/oauth/device`、`/oauth/token`）及流式 `POST /api/upload` 协议，
+与 Minutes MCP 使用同一账号体系，无需运行电脑端 MCP。令牌存于平台安全存储，
+过期自动刷新；录音时间随上传发送。默认传 `kb=0`，仅本人可见且不自动进入公司知识库。
+网络中断而未拿到回执时，不自动重新提交，应先在 Minutes 查看结果。
+
+上传回执会将 Minutes 的 `/t/<稿件编号>` 网页与本地录音自动关联，重启和重命名后保留。
+录音详情页点“在 Minutes 查看纪要和逐字稿”在浏览器打开稿件（需要飞书登录）。
+已上传的录音可在“更多操作 → 关联 Minutes 网页”粘贴稿件链接；解除关联只影响本机，
+不会删除 Minutes 稿件。当前通过网页查看稿件，不把远程逐字稿同步回本地。
+
+录音详情支持添加、修改和清空本机备注，重启、重命名后保留；备注不作为转写文本上传。
+App 自动转写默认关闭，由 Minutes 后端处理。首次升级到此流程也会关闭旧版本保存的
+自动转写开关一次；以后若明确需要 App 内转写，可在设置中手动开启。
+
 ```bash
 # macOS release + DMG → dist/soundcore-manager-<version>-macos.dmg
 ./scripts/build-dmg.sh
